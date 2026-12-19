@@ -31,12 +31,12 @@ subsection={format=\large\sffamily\bfseries\color{sea},beforeskip=10pt,afterskip
 \noindent\mystrong{摘要}\quad 把同一批四条请求的 KV 总长度固定在 16K，最长请求从 4K 增到 13K 时，关闭切分的单层注意力耗时从 193.52 增到 268.34 微秒。FlashInfer 自动切分把四组耗时稳定在 190.19 至 197.05 微秒之间。在一长三短的输入上，耗时缩短 26.6\%，按 KV 字节数折算的有效带宽达到显存理论峰值的 88.7\%。当每个 KV 头的任务数从 16 增到 32，复测中位数只差 0.53 微秒。对于这类长短不一的请求，切分的主要价值在于分散最长请求的工作，收益取决于原本有多少并行工作可用。
 
 \section{总长度相同，为什么耗时不同？}
-单步解码时，每条请求的每个查询头只有一行 Query。FlashAttention-2 可以让不同线程块分别处理不同的查询行\,[1,2]。当这一方向不够分时，长请求还要扫描大量历史的 Key 和 Value。沿 KV 方向把扫描切成多段，可以把同一行的工作交给多个线程块\,[3,4]。代价是额外保存局部状态并合并结果。
+单步解码时，每条请求的每个查询头只有一行 Query。FlashAttention-2 可以让不同线程块分别处理不同的查询行\,[1,2]。单步解码只有一个新位置，难以继续沿查询行分工。长请求却仍要扫描大量历史的 Key 和 Value。沿 KV 方向把扫描切成多段，可以把同一行的工作交给多个线程块\,[3,4]。代价是额外保存局部状态并合并结果。
 
 \begin{center}\includegraphics[width=\linewidth]{latency.pdf}\end{center}
 \captext{图 1\quad 四组输入的单层注意力耗时。横轴为四条请求各自的长度（K），1K 等于 1,024 个位置。柱高为首轮 21 组均时的中位数，误差线连接第 25 与第 75 百分位。}
 \subsection{研究分工与报告增量}
-FlashInfer 提供分页解码内核和规划器，测试沿用库的实现。本文的工作包括复算注意力合并，模拟四队列分工，核对规划器源码和运行记录，构造等总长度对照并测量带宽。课堂展示聚焦固定缓冲区的结果。报告新增 256 MiB 缓冲池轮换、两阶段 Triton 解码算子与规划计时拆解。新增对照显示，固定地址下的高有效带宽包含缓存复用，不能外推到数值相同、地址不同的输入。
+FlashInfer 提供分页解码内核和规划器，测试沿用库的实现。本文的工作包括复算注意力合并，模拟四队列分工，核对规划器源码和运行记录，构造等总长度对照并测量带宽。课堂展示聚焦固定缓冲区的结果。报告新增 256 MiB 缓冲池轮换、分页寻址校验、两版 Triton 解码算子对照、分段粒度扫描和规划计时拆解。新增对照显示，固定地址下的高有效带宽包含缓存复用，不能外推到数值相同、地址不同的输入。
 
 \newpage
 \section{如何把一行注意力分给多个线程块}
@@ -61,7 +61,7 @@ FlashInfer 提供分页解码内核和规划器，测试沿用库的实现。本
 
 同样的方法用于 $(7,3,3,3)$K，却得到一个 4K 和四个 3K。至少一个队列要接两份，最大负载为 6K。两组的平均负载都是 4K，能否均分还取决于分段边界。
 
-\captext{按 4K 上限划分后的队列负载（单位 K），同一列对应同一个等速队列。}
+\captext{表 1\quad 按 4K 上限划分后的队列负载（单位 K），同一列对应同一个等速队列。}
 \begin{center}\small
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}\toprule
 输入长度 & 队列一 & 队列二 & 队列三 & 队列四 & 最大负载\\\midrule
@@ -86,7 +86,7 @@ FlashInfer 提供分页解码内核和规划器，测试沿用库的实现。本
 \]
 $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超过预算，当前路径保留整条请求。对 $(13,1,1,1)$K，三条短请求各占一段，给长请求留下六段。长请求共有 $13\times1024/16=832$ 页，每段上限为 $\lceil832/6\rceil=139$ 页，即 $139\times16=2{,}224$ 个位置。若上限减到 138 页，长请求就要七段，整批将超过预算。
 
-\captext{表 1\quad 二分搜索复算与运行时记录。段数按每个 KV 头统计。}
+\captext{表 2\quad 二分搜索复算与运行时记录。段数按每个 KV 头统计。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}\toprule
 四条请求（K） & 复算上限（页） & 记录上限（位置） & 实际段数\\\midrule
 4/4/4/4 & 128 & 2,048 & 8\\
@@ -99,15 +99,18 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 
 \newpage
 \section{固定总长度下的带宽与切分粒度}
+\begingroup\linespread{1.05}\selectfont
 \subsection{控制变量与采样}
-主实验使用标准正态随机 FP16 张量、连续页表和固定地址。每种输入分别测试关闭切分、自动切分及五档固定段长。共 9 种输入、63 种配置。以 FP32 整行结果作参考，两轮中最大绝对误差为 $1.53\times10^{-4}$。预热后用 CUDA Event 测量，每个样本重放 4 次包含 32 次调用的 CUDA Graph，除以 128 得到均时。每轮打乱策略次序，共取 21 个样本。复测重启进程，随机种子仍为 1214。编译和规划不计入执行耗时。
+主实验用标准正态 FP16 输入、连续页表和固定地址。9 种输入各测关闭、自动与五档固定段长，共 63 种配置。以 FP32 整行结果作参考，两轮中最大绝对误差为 $1.53\times10^{-4}$。预热后用 CUDA Event 测量，每个样本重放 4 次包含 32 次调用的 CUDA Graph，除以 128 得到均时。每轮打乱策略次序，共取 21 个样本。复测重启进程，随机种子仍为 1214。编译和规划不计入执行耗时。
 
 \subsection{按 KV 字节数建立带宽模型}
-沿用第 1 讲的计算强度模型\,[7]。每个历史位置的 $QK^\top$ 和 $PV$ 共需约 $4\times32\times128$ 次浮点操作（一次乘加计两次），两个 FP16 张量共占 $2\times8\times128\times2=4{,}096$ 字节。在组内复用 KV、忽略指数及小张量的口径下，算术强度为 4 FLOP/B。按 384 GB/s 的 GDDR7 理论峰值\,[8]，这条带宽斜线给出的主运算上界为 1.536 TFLOP/s。
+沿用第 1 讲的计算强度模型\,[7]。每个历史位置的 $QK^\top$ 和 $PV$ 共需约 $4\times32\times128$ 次浮点操作（一次乘加计两次），两个 FP16 张量共占 $2\times8\times128\times2=4{,}096$ 字节。在组内复用 KV、忽略指数及小张量的口径下，算术强度为 4 FLOP/B。按 384 GB/s 的 GDDR7 理论峰值\,[8]，带宽模型给出的主运算上界为 1.536 TFLOP/s。
 
-令 $L$ 为整批 KV 总位置数，$t$ 为微秒计的单层中位耗时。按每份 KV 读一次折算，有效带宽 $B_{\rm KV}=4096L/(1000t)$ GB/s。16K 对应 64 MiB，完整从显存读取一遍的理想时间为 174.76 微秒。实际 DRAM 读写量还取决于片上复用和临时状态。
+以 FP32 为参照，按 4,608 个 CUDA 核心、1,425--2,347 MHz 的规格范围\,[8] 和每周期一次乘加，理论吞吐约 13.13--21.63 TFLOP/s。除以带宽，Roofline 拐点约为 34.2--56.3 FLOP/B。上述强度落在带宽侧。这里用规格估算上界，实际时钟及缓存流量需另测。
 
-\captext{表 2\quad 首测耗时（微秒），自动切分的有效 KV 带宽（GB/s）及其相对 384 GB/s 的比例。}
+令 $L$ 为整批 KV 总位置数，$t$ 为微秒计的单层中位耗时。按每份 KV 读一次折算，有效带宽 $B_{\rm KV}=4096L/(1000t)$ GB/s。16K 对应 64 MiB，完整从显存读取一遍的理想时间为 174.76 微秒。
+
+\captext{表 3\quad 首测耗时（微秒），自动切分的有效 KV 带宽（GB/s）及其相对 384 GB/s 的比例。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}\toprule
 组合（K） & 关闭 & 自动 & 首测加速比 & 复测加速比 & 有效带宽 & 峰值占比\\\midrule
 4/4/4/4 & 193.52 & 191.65 & 1.01 & 1.00 & 350.2 & 91.2\%\\
@@ -117,7 +120,7 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 \bottomrule\end{tabular*}\end{center}
 一长三短时，关闭切分的有效带宽降至 250.1 GB/s。自动切分节约 71.29 微秒，耗时缩短 26.6\%。等长组已经有较均匀的工作，两个四分位区间在 193.03 至 193.40 微秒间重叠。四组自动切分都回到 340.6 至 352.9 GB/s，最长任务缩短后，搬运相同容量的数据成为共同约束。
 
-\captext{表 3\quad 固定 13/1/1/1，比较每段位置上限。区间为第 25 至 75 百分位，时间单位为微秒。}
+\captext{表 4\quad 固定 13/1/1/1，比较每段位置上限。区间为第 25 至 75 百分位，时间单位为微秒。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}\toprule
 段长上限 & 段数 & 首测 & 首测区间 & 复测 & 复测区间\\\midrule
 8,192 & 5 & 219.21 & 217.54--228.22 & 218.30 & 213.69--221.20\\
@@ -126,14 +129,14 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 1,024 & 16 & 193.29 & 190.24--198.68 & 190.55 & 189.90--191.44\\
 512 & 32 & 198.37 & 191.32--204.08 & 191.08 & 190.54--194.75\\
 \bottomrule\end{tabular*}\end{center}
-段长从 1,024 缩至 512，任务翻倍。首测多用 5.08 微秒，复测多用 0.53 微秒，两轮的区间均重叠。自动上限 2,224 已接近带宽上界，继续切细没有稳定收益。
+段长从 1,024 缩至 512，任务翻倍。首测多用 5.08 微秒，复测多用 0.53 微秒，两轮的区间均重叠。自动上限 2,224 已接近带宽上界，继续切细没有稳定收益。\par\endgroup
 
 \newpage
 \section{小工作集为什么能超过显存峰值？}
 \subsection{有效带宽与二级缓存}
 本机 CUDA 属性给出的 L2 容量为 33,554,432 字节，即 32 MiB。将主实验扩展到单条请求和 16 条短请求后，首轮中所有 64 或 128 MiB 输入在自动模式下达到 340.6 至 356.4 GB/s，相当于峰值的 88.7\% 至 92.8\%。反过来，表中最小的两个工作集却超过了显存峰值。
 
-\captext{表 4\quad 改变批大小和单条长度。每种输入的加速比都以同组关闭切分为基准。}
+\captext{表 5\quad 改变批大小和单条长度。每种输入的加速比都以同组关闭切分为基准。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}\toprule
 条数$\times$长度（K） & MiB & 关闭（$\mu$s） & 自动（$\mu$s） & 加速比 & GB/s & 峰值占比\\\midrule
 1$\times$1 & 4 & 15.01 & 7.64 & 1.96 & 548.8 & 142.9\%\\
@@ -147,7 +150,7 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 \subsection{报告补充实验 A　轮换 256 MiB 的 KV 池}
 每种输入复制出内容完全相同、地址不同的 KV。单条 4K 轮换 16 份，两个 16K 批次各轮换 4 份。每张 CUDA Graph 包含 16 次调用，逐次轮换，四遍重放组成一个样本。每轮随机交错测量，记录 31 轮。下表在同一次运行内比较固定地址与轮换地址。
 
-\captext{表 5\quad 轮换前后关闭与自动切分的中位耗时（微秒）及有效带宽（GB/s）。}
+\captext{表 6\quad 轮换前后关闭与自动切分的中位耗时（微秒）及有效带宽（GB/s）。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}\toprule
 组合（K） & 地址 & 关闭 & 自动 & 加速比 & 关闭带宽 & 自动带宽\\\midrule
 1$\times$4 & 固定 & 52.12 & 16.12 & 3.23 & 321.9 & 1,040.6\\
@@ -162,16 +165,16 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 \newpage
 \section{报告补充实验 B　自编分页解码与合并算子}
 \subsection{把两个阶段拆开测}
-为检验合并开销，使用 Triton 实现两个可独立启动的内核。第一阶段按库实际给出的段长构造任务表，表项为请求号和逻辑起止位置。每个程序实例负责一个片段的一个查询头，使用 $\lfloor h/4\rfloor$ 找到共享的 KV 头。每轮读 32 个位置，先通过页表定位物理页，再加载连续的 128 维特征。对不足 32 的尾段做掩码，越界分数置为负无穷。
+为检验合并开销，使用 Triton 实现两个可独立启动的内核。第一阶段按库实际给出的段长构造任务表，表项为请求号和逻辑起止位置。初版中每个程序实例负责一个片段的一个查询头，使用 $\lfloor h/4\rfloor$ 找到共享的 KV 头。每轮读 32 个位置，先通过页表定位物理页，再加载连续的 128 维特征。对不足 32 的尾段做掩码，越界分数置为负无穷。
 
 在块内维护参考最大值 $m$、分母 $z$ 和向量分子 $u$。对新块的缩放点积分数 $x$，令 $m'=\max(m,\max_j x_j)$，更新
 \[
  z'=e^{m-m'}z+\sum_j e^{x_j-m'},\qquad
  u'=e^{m-m'}u+\sum_j e^{x_j-m'}v_j .
 \]
-第一阶段写出 FP32 的 $u/z$ 和 $m+\log z$。第二阶段按请求和查询头读取状态，把第 2 节的多段归约一次完成，再写回 FP16。四种长度分布全部对照 FP32 整行参考输出；两阶段连跑的最大绝对误差为 $6.10\times10^{-5}$，通过 $2\times10^{-3}$ 阈值。
+第一阶段写出 FP32 的 $u/z$ 和 $m+\log z$。第二阶段按请求和查询头读取状态，把第 2 节的多段归约一次完成，再写回 FP16。四种长度分布都与 FP32 整行输出对照。初版两阶段连跑的最大绝对误差为 $6.10\times10^{-5}$，通过 $2\times10^{-3}$ 阈值。
 
-\captext{表 6\quad 固定地址，分段计算、单独合并、两阶段连跑和库的自动模式均独立计时（微秒）。}
+\captext{表 7\quad 初版整页基线（extra），分段计算、单独合并、两阶段连跑和库的自动模式均独立计时（微秒）。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}\toprule
 组合（K） & 分段计算 & 合并 & 合并占比 & 两阶段连跑 & 库自动模式\\\midrule
 4/4/4/4 & 429.62 & 1.56 & 0.36\% & 430.40 & 197.21\\
@@ -179,14 +182,47 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 10/2/2/2 & 366.87 & 2.40 & 0.65\% & 372.83 & 192.78\\
 13/1/1/1 & 380.12 & 2.21 & 0.58\% & 388.53 & 192.15\\
 \bottomrule\end{tabular*}\end{center}
-\captext{合并占比取独立合并中位数除以两段独立中位数之和。连跑列来自独立捕获的 CUDA Graph，每次解码连续启动两个内核。}
-\subsection{单测合并时复用什么数据？}
-为控制变量，三个 CUDA Graph 分别执行分段计算、复用已有状态的合并、分段计算接合并。库和自编内核在同一轮读取相同的 FP16 张量，使用相同的段长。每轮将各图的计时顺序打乱。独立合并重复读取小型状态数组，连跑则在合并前写入新状态。因此应直接比较连跑和库的实测值，不能用两列中位数相加替代连跑。
+\captext{合并占比为独立合并中位数除以两个阶段独立中位数之和。单测合并会复用小型状态数组，连跑列单独计时。}
+初版合并占比为 0.36\% 至 0.65\%。以 13/1/1/1 为例，分段计算耗时 380.12 微秒，合并只用 2.21 微秒。自编连跑的有效带宽为 172.7 GB/s，库达到 349.3 GB/s。下一步优先优化分段计算。
 
-\subsection{优化次序由计时决定}
-自编实现中，单独合并只占两段独立计时之和的 0.36\% 至 0.65\%。以 13/1/1/1 为例，分段计算耗时 380.12 微秒，合并只用 2.21 微秒。同组自编连跑的有效带宽为 172.7 GB/s，库达到 349.3 GB/s。即使完全省去这次合并，分段计算仍是主要成本。
+\subsection{尾页不满时，下一条请求从哪里开始？}
+初版整批累加有效长度，仅适用于前序请求都占满尾页的情形。若首条长 19，第二条应从页表第 2 项的页首开始（从 0 编号）。把 19 直接除以 16 会落在第 1 页的空位。修正后按请求 $r$ 的局部位置 $j$ 查询物理页，页内位置为 $j\bmod16$\,[9]。
+\[
+ p=\mathrm{indices}\big[\mathrm{indptr}[r]+\lfloor j/16\rfloor\big].
+\]
+用两组长度 $(32,64,272,1040)$ 与 $(19,63,257,1029)$，各测试顺序和乱序物理页。尾部空位填入 1,000，FP32 参考按页表取回并截断。四例中两版自编算子相对参考的最大绝对误差为 $4.74\times10^{-4}$，与库输出的最大差为 $9.77\times10^{-4}$，均低于 $2\times10^{-3}$。
 
-这条对照暴露了一个具体的访存优化机会。当前实现让四个查询头各自扫描同一份 KV，独立加载让共享依赖缓存。下一版可让同组四个头共用一次 KV 加载，在寄存器中分别维护四份累加器，再检查寄存器压力和活跃线程块数。按同一页表对照每个输出和 DRAM 字节数，就能检验额外片上状态是否值得。
+\newpage
+\section{报告补充实验 C　四个查询头共读 KV 的收益}
+\subsection{同一份输入，改变加载方式}
+两版均按请求局部寻址，使用相同页表、分段上限与归约内核。v1 每个程序实例负责一个查询头。v2 让共享同一 KV 头的四个查询头共用一块 K、V，分别维护四份在线状态。每组输入将两版和库的计时随机交错，预热后记录 31 轮，每轮重放 4 次，每次 16 个调用。表 7 是早期记录，下面的比较统一使用本次重测值。
+
+\captext{表 8\quad 各实现的完整执行时间中位数（微秒）和有效 KV 带宽（GB/s）。末列为 v2 耗时低于 v1 的轮数。}
+\begin{center}\small\setlength{\tabcolsep}{3pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}\toprule
+组合（K） & v1 耗时 & v2 耗时 & 库耗时 & v1 带宽 & v2 带宽 & 库带宽 & 轮数\\\midrule
+4/4/4/4 & 376.35 & 388.80 & 193.06 & 178.3 & 172.6 & 347.6 & 12/31\\
+7/3/3/3 & 444.56 & 425.87 & 195.64 & 151.0 & 157.6 & 343.0 & 22/31\\
+10/2/2/2 & 348.03 & 351.97 & 190.87 & 192.8 & 190.7 & 351.6 & 14/31\\
+13/1/1/1 & 384.28 & 364.43 & 190.21 & 174.6 & 184.1 & 352.8 & 30/31\\
+\bottomrule\end{tabular*}\end{center}
+一长三短时，v2 的中位耗时下降 5.17\%，四分位区间从 382.66--388.80 移到 364.10--378.42 微秒。等长组中位耗时上升 3.31\%，两个区间重叠。共享加载的收益因分布而异。
+
+编译记录显示，分段内核每线程寄存器数从 56 增至 200。每头 9 段时，程序实例从 $9\times32=288$ 个减到 $9\times8=72$ 个。显式加载减少，同时可调度实例变少，每个实例保留更多状态。下一步可测量活跃线程束与实际读流量，区分这些因素的影响。
+
+\subsection{段数增加，合并成本如何变化？}
+固定 13/1/1/1 和 v2，逐档改变段长，分别捕获分段计算、合并与两阶段连跑。每个档位的连跑输出都经过 FP32 参考校验。占比沿用表 7 的口径。
+
+\captext{表 9\quad 每 KV 头的分段粒度与 v2 各阶段中位耗时（微秒）。2,224 对应库的自动上限。}
+\begin{center}\small\setlength{\tabcolsep}{3pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}\toprule
+段长 & 段数 & 分段计算 & 合并 & 合并占比 & 连跑 & 连跑四分位区间\\\midrule
+8,192 & 5 & 1142.76 & 1.27 & 0.11\% & 1144.84 & 1143.54--1157.26\\
+4,096 & 7 & 646.13 & 2.04 & 0.32\% & 646.30 & 645.83--654.86\\
+2,224 & 9 & 362.73 & 2.11 & 0.58\% & 364.43 & 364.10--378.42\\
+2,048 & 10 & 447.30 & 2.12 & 0.47\% & 449.39 & 448.77--453.52\\
+1,024 & 16 & 330.27 & 2.26 & 0.68\% & 332.41 & 332.20--341.30\\
+512 & 32 & 332.83 & 2.65 & 0.79\% & 334.66 & 334.43--338.44\\
+\bottomrule\end{tabular*}\end{center}
+从 5 段到 32 段，合并增加 1.38 微秒，占比从 0.11\% 升至 0.79\%。从 16 段到 32 段，连跑中位数相差 2.25 微秒，区间重叠。分段计算仍占主要成本。该扫描描述自编实现，FlashInfer 的内部开销还需分别剖析。
 
 \newpage
 \section{报告补充分析　把规划调用和同步等待分开}
@@ -196,7 +232,7 @@ $p_i$ 是第 $i$ 条请求的页数，每页 16 个位置。当请求条数超�
 \subsection{新测量怎样分离计时区间}
 在同一进程分别传入 GPU 与 CPU 上的页表元数据。每轮随机交换测试次序，先同步清空前序任务，再记录调用线程 CPU 时间、调用至返回的墙钟时间和显式同步的尾部等待。前 10 轮预热后保留 101 轮。线程 CPU 时间与墙钟时间描述同一次调用的不同方面，不能相加。总耗时先逐样本相加，再取中位数。
 
-\captext{表 7\quad 自动模式的规划开销。时间单位为微秒，末列给出总耗时的四分位区间。}
+\captext{表 10\quad 自动模式的规划开销。时间单位为微秒，末列给出总耗时的四分位区间。}
 \begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}\toprule
 元数据 & 线程 CPU & 调用墙钟 & 尾部同步 & 总耗时 & 总耗时区间\\\midrule
 GPU & 186.409 & 190.805 & 15.310 & 219.539 & 168.804--271.447\\
@@ -216,13 +252,13 @@ GPU 元数据路径在接口返回前就比 CPU 元数据路径花费更长时�
 
 \newpage
 \section{结论、局限与后续计划}
-在总量固定为 16K 的四组输入中，自动切分的收益随长短差距增大。一长三短时，首轮加速比为 1.36，复测为 1.41，轮换地址后仍为 1.40。短请求则需要同时看工作集和并行度。单条 4K 的固定缓冲区结果不能直接代表每次访问新地址的推理流量。
+在总量固定为 16K 的四组输入中，自动切分的收益随长短差距增大。一长三短时，首轮加速比为 1.36，复测为 1.41，轮换地址后仍为 1.40。自编算子中，四头共享加载在四组中有两组中位数下降，说明减少重复加载也要权衡可调度的任务数。短请求则需要同时看工作集和并行度。单条 4K 的固定缓冲区结果不能直接代表每次访问新地址的推理流量。
 
 本实验测量单层、合成输入和顺序页表。轮换降低了跨调用复用，但没有强制清空 L2。有效 KV 带宽按逻辑数据量计算，缓存命中率和物理显存流量需要硬件计数器确认。自编算子的合并占比适用于该实现，库内阶段还需独立剖析。原始两轮未分段记录规划时间，无法追溯唯一波动来源。后续将以真实请求轨迹比较分组复用与随机页表，联合记录 L2 命中率、DRAM 读写字节、活跃线程块和整模型逐词延迟。
 
 \section{参考文献与复现说明}
 \small\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}
-[1] 上海交通大学人工智能学院，2026．\href{https://visionary-laboratory.github.io/parallel-computing-course/lectures/10-flash-attention/}{《并行计算与算子编程》第 10 讲 FlashAttention}，第 11、73、74 页。12 月 11 日第 5 节 14:00 至 15:21，在线状态缩放。
+[1] 上海交通大学人工智能学院，2026．\href{https://visionary-laboratory.github.io/parallel-computing-course/lectures/10-flash-attention/}{《并行计算与算子编程》第 10 讲 FlashAttention}，在线 Softmax 与 FA2 的任务划分，见第 37、38 页及在线状态更新小节。
 
 [2] T. Dao. \href{https://arxiv.org/abs/2307.08691}{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}. ICLR 2024, §3.2.
 
@@ -234,18 +270,21 @@ GPU 元数据路径在接口返回前就比 CPU 元数据路径花费更长时�
 
 [6] FlashInfer v0.7.6.post1，2026 年实验版本。接口见 \href{https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/flashinfer/decode.py}{\texttt{flashinfer/decode.py}}。\par 规划器见 \href{https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/include/flashinfer/attention/scheduler.cuh}{\texttt{include/flashinfer/attention/scheduler.cuh}}。\par 段长搜索函数为 \texttt{PrefillBinarySearchKVChunkSize}，见第 101 至 129 行。
 
-[7] 上海交通大学人工智能学院，2026．\href{https://visionary-laboratory.github.io/parallel-computing-course/lectures/01-introduction/}{《并行计算与算子编程》第 1 讲}，性能模型。9 月 20 日第 3 节 22:40 至 23:09，计算强度与数据搬运。
+[7] 上海交通大学人工智能学院，2026．\href{https://visionary-laboratory.github.io/parallel-computing-course/lectures/01-introduction/}{《并行计算与算子编程》第 1 讲}，性能模型、计算强度与数据搬运。
 
-[8] NVIDIA. \href{https://www.nvidia.com/en-eu/geforce/laptops/50-series/}{GeForce RTX 50 Series Laptops}, RTX 5070 Laptop GPU, Memory Bandwidth，2026 年查阅。
+[8] NVIDIA. \href{https://www.nvidia.com/en-eu/geforce/laptops/50-series/}{GeForce RTX 50 Series Laptops}, RTX 5070 Laptop GPU, CUDA Cores, Boost Clock, Memory Bandwidth，2026 年查阅。
+
+[9] FlashInfer. \href{https://docs.flashinfer.ai/tutorials/kv_layout.html}{KV Layout}，Paged KV Cache，2026 年查阅。另见 \href{https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html\#roofline-charts}{NVIDIA Nsight Compute Profiling Guide}，Roofline Charts。
 
 \mystrong{代码与记录}\quad \url{https://github.com/Aletheiar/FlashInfer-SplitKV-Study}
 
-在仓库的 \texttt{experiments} 目录运行。前两行用标准库离线核验，后两行需 WSL2、Python 3.10.19、PyTorch 2.10.0+cu128、FlashInfer 0.7.6.post1 和 Triton 3.6.0，输出到新目录。
+在仓库的 \texttt{experiments} 目录运行。前两行用标准库离线核验，后三行需 WSL2、Python 3.10.19、PyTorch 2.10.0+cu128、FlashInfer 0.7.6.post1 和 Triton 3.6.0，输出到新目录。
 \begin{verbatim}
 python model.py
 python verify.py
 python bench.py --out rerun
 python extra.py --out rerun_extra
+python optimize.py --out rerun_opt
 \end{verbatim}
-\captext{复核时对照 results、repeat 和 extra 下的原始样本与汇总表。复算脚本和输出格式见实验目录中的 README。}
+\captext{复核时对照 results、repeat、extra 和 optimization 下的原始样本与汇总表。复算脚本和输出格式见实验目录中的 README。}
 \end{document}

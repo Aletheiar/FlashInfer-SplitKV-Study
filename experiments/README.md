@@ -22,8 +22,18 @@ python verify.py
 - `extra/` 中的 fixed 和 rotate 代表固定与轮换 KV 地址，off 和 auto 区分切分策略。轮换池共 256 MiB，各份内容相同。1×4K 用 16 份，4/4/4/4 和 13/1/1/1 用 4 份。轮换减少跨调用复用，未主动清空 L2。
 - partial 与 merge 分别对自编 Triton 分段、归约内核独立计时。pipeline 表示连续执行两阶段，输出与 FP32 参考比较，阈值为 0.002。单独阶段没有可与整行输出直接对照的误差值，CSV 对应项留空。合并占比由两个独立中位数计算，仅适用于该实现。
 - 最后一组的 plans 字段保存 GPU 与 CPU 元数据两条路径各 101 组三元组，依次为调用线程 CPU 时间、调用墙钟时间、尾部同步等待。总时间为后两项之和。model 保留纯 CPU 复算的 101 个均时，每次取 50 遍平均值。
-- `evidence.py` 从三组原始数据推导正文用量。默认的 `verify.py` 复算后与 `evidence.json` 比较，完整目录下还核对报告 TeX 表格和关键正文数字、PPTX 表格、图表缓存、误差线及讲稿。原两轮 max_abs 和 rmse 只存在 CSV 中，离线只能核对记录和阈值。物理峰值 384 GB/s 来自报告文献 [8]。
+- `evidence.py` 从四批原始数据推导正文用量。默认的 `verify.py` 复算后与 `evidence.json` 比较，完整目录下还核对报告 TeX 表格和关键正文数字、PPTX 表格、图表缓存、误差线及讲稿。原两轮 max_abs 和 rmse 只存在 CSV 中，离线只能核对记录和阈值。物理峰值 384 GB/s 来自报告文献 [8]。
 - 增量实验使用 Triton 3.6.0。新测量存到新目录后，向 verify.py 显式传入目录名可单独验证该批记录，不要求新耗时等于历史结果。
+
+## 共享加载与分页校验
+
+本次重测保存在 `optimization/`。旧的 results、repeat、extra 原样保留。早期 extra 使用整页顺序输入，现有 extra.py 中的 v1 改为请求局部寻址。将两版性能放在同一轮比较时使用 optimization 的记录，避免跨进程、跨轮次计算性能变化。
+
+- `bench.py` 的 paged_inputs 按请求向上取整分配物理页，未使用的尾页槽填入 1000。reference 用页表收集每条请求的有效 KV，截断尾页后计算完整 FP32 注意力。打乱物理页时同步搬移数据，保持逻辑内容一致。
+- `extra.py` 的 partial 逐查询头加载。partial_v2 把同组四个头的加载合并，分别保留 FP32 分子、分母和最大值。两个版本使用同一个 merge。FlashInfer 使用 fa2 和 Tensor Core，自编内核沿用逐元素乘法与归约。两者的阶段耗时不能互相代替。
+- `optimize.py` 将整页和非整页输入分别按顺序和乱序测试一次，记录页表、尾页和误差到 correctness.json。自编算子的测试段长固定为 256 个位置，库使用自动模式。通过条件是两版分别与 FP32、库输出的最大绝对差均低于 0.002。离线核验检查所记误差及页表约束，重新计算输出需 GPU。
+- 四个主形状分别按库的自动段长重测 v1、v2、fa2 整次执行，对 v2 另测分段和合并。13/1/1/1 加入另外五档固定段长，共 35 个计时条件。每轮随机交错，丢弃前 4 轮，保留 31 轮，每轮 4 次重放，每次 16 个调用。samples.json 保存每轮次序、均时、分段记录及编译器资源信息。
+- summary.csv 的 cap 单位是位置，tiles 是每个 KV 头的总段数，kv_GBs 仅对完整解码计算。单独计时的 partial 和 merge 两列不填写整行误差或有效 KV 带宽。按样本升序取第 9、16、23 项为 P25、中位数、P75。各阶段占比由独立中位数计算。
 
 ## 重跑 GPU 测量
 
@@ -33,7 +43,8 @@ python verify.py
 python bench.py --test --out test-once
 python bench.py --out rerun
 python extra.py --out rerun_extra
-python verify.py rerun rerun_extra
+python optimize.py --out rerun_opt
+python verify.py rerun rerun_extra rerun_opt
 ```
 
 输出路径需要是新目录。快速测试只运行最偏斜的一组，完整校验需要全部 63 种配置。核对不同 GPU 的记录时，须按实际 SM 数调整 model.py 中 automatic 函数的默认 sms 参数。`_plan_info` 和工作区偏移是指定版本的内部接口，升级 FlashInfer 时应重新核对。两轮结果可能随显卡频率、温度和其他任务改变。

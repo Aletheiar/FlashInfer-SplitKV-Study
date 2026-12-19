@@ -1,4 +1,4 @@
-"""Derive all numeric exhibits from the three runs. No CUDA dependency."""
+"""Derive all numeric exhibits from the four measurement directories. No CUDA dependency."""
 import csv, json, math, statistics as st
 from pathlib import Path
 from model import automatic
@@ -58,6 +58,92 @@ def validate_extra(folder='extra'):
     print(folder,'OK: 28 conditions, 101 plan samples per path')
     return plans
 
+def optimization(folder='optimization'):
+    """Rebuild every v1/v2 comparison and reduction scan from per-round timings."""
+    import itertools, random
+    root=ROOT/folder
+    def load(name):return json.loads((root/(name+'.json')).read_text())
+    env=load('env')
+    assert [env[k] for k in ('sm_count','L2_bytes','rounds','inner','replays','warmups','seed')]==[36,33554432,31,16,4,4,1220]
+    assert '5070 Laptop' in env['gpu'] and (env['torch'],env['flashinfer'],env['triton'])==('2.10.0+cu128','0.7.6.post1','3.6.0')
+    tests=load('correctness')
+    assert len(tests)==4
+    for case,(lens,shuffle) in zip(tests,itertools.product(([32,64,272,1040],[19,63,257,1029]),(False,True))):
+        assert case['lengths']==lens and case['shuffled']==shuffle and case['cap']==256
+        ptr=[0]+list(itertools.accumulate((n+15)//16 for n in lens))
+        assert case['indptr']==ptr and case['tail']==[(n-1)%16+1 for n in lens]
+        pages=list(range(ptr[-1]))
+        if shuffle:random.Random(env['seed']).shuffle(pages)
+        assert case['pages']==pages and case['ref_permutation_error']==0
+        assert set(case['max_abs'])=={'v1','v2','fa2','v1_fa2','v2_fa2','v1_v2'}
+        assert all(0<=x<.002 for x in case['max_abs'].values())
+    with (root/'summary.csv').open() as file:rows=list(csv.DictReader(file))
+    table={(r['shape'],r['kernel']):r for r in rows}
+    assert len(table)==len(rows)==35
+    raw=load('samples')
+    assert [rec['shape'] for rec in raw]==MAIN
+    comparisons,scan,regs=[],[],[]
+    for rec in raw:
+        k=rec['shape']
+        lens=sizes(k)
+        a,n=automatic(lens)
+        assert (a,n)==(rec['auto'],rec['plan'][0])
+        caps=[8192,4096,a,2048,1024,512] if k==MAIN[-1] else [a]
+        times=rec['times_us']
+        req={'fa2':a,'v1_'+str(a):a}
+        req.update({stage+'_'+str(c):c for c in caps for stage in ('v2','partial','merge')})
+        assert set(req)==set(times)==set(rec['meta'])
+        assert len(rec['order'])==31 and all(sorted(o)==sorted(req) for o in rec['order'])
+        for label,c in req.items():
+            row=table[k,label]
+            meta=rec['meta'][label]
+            assert int(row['tiles'])==meta['tiles']==sum(math.ceil(l/c) for l in lens)
+            assert int(row['cap'])==c==meta['cap']
+            vals=times[label]
+            assert len(vals)==31 and all(math.isfinite(v) and v>0 for v in vals)
+            med,low,high=stats(vals)
+            assert [float(row[t]) for t in ('median_us','q1_us','q3_us')]==[med,low,high]
+            if label.startswith(('v1','v2','fa2')):
+                assert float(row['kv_GBs'])==bandwidth(k,med)
+                assert 0<=float(row['max_abs'])==meta['max_abs']<.002
+            else:
+                assert not row['kv_GBs'] and not row['max_abs'] and 'max_abs' not in meta
+        def get(name,c):return stats(times[f'{name}_{c}'])
+        u,l1,h1=get('v1',a)
+        v,l2,h2=get('v2',a)
+        f=st.median(times['fa2'])
+        comparisons.append([k,u,v,f,bandwidth(k,u),bandwidth(k,v),bandwidth(k,f),100*(1-v/u),
+                            l1,h1,l2,h2,sum(b<a for a,b in zip(times[f'v1_{a}'],times[f'v2_{a}']))])
+        both=[rec['resources'][ver] for ver in ('v1','v2')]
+        assert all(m['warps']==4 and m['registers']>0 and m['spills']>=0 for m in both)
+        regs.append([m['registers'] for m in both])
+        if k==MAIN[-1]:
+            for cap in caps:
+                partial=get('partial',cap)[0]
+                merge=get('merge',cap)[0]
+                total,q1,q3=get('v2',cap)
+                tiles=sum(math.ceil(l/cap) for l in lens)
+                scan.append([cap,tiles,partial,merge,100*merge/(partial+merge),total,q1,q3])
+    print(folder,'OK: 4 paging tests, 35 conditions x 31 rounds')
+    return dict(pairs=comparisons,scan=scan,registers=regs,
+        pair_error=max(max(t['max_abs'].values()) for t in tests),
+        fp_error=max(t['max_abs'][v] for v in ['v1','v2'] for t in tests),
+        test_error=[max(t['max_abs'].values()) for t in tests],
+        growth=scan[-1][3]-scan[0][3],pipeline_error=max(float(r['max_abs'] or 0) for r in rows))
+
+def exhibits(first,second):
+    key=MAIN[-1]
+    anchors=[]
+    for mode in ('off','8192','auto','1024','512'):
+        x,y=first[key,mode],second[key,mode]
+        anchors.append([mode,int(x['tiles']),float(x['median_us']),float(y['median_us']),float(y['q1_us']),float(y['q3_us'])])
+    # NVIDIA product specifications [8], FMA counts as two FP operations.
+    peaks=[4608*2*mhz/1e6 for mhz in (1425,2347)]
+    return dict(optimization=optimization(),anchors=anchors,roofs=peaks,
+                ridge=[v*1000/PEAK for v in peaks],
+                equal_saved=float(first[MAIN[0],'off']['median_us'])-float(first[MAIN[0],'auto']['median_us']))
+
+
 def evidence():
     plans=validate_extra()
     a,b,x=map(rows,['results','repeat','extra'])
@@ -97,7 +183,7 @@ def evidence():
         plan.append([k,*map(st.median,cols),*stats(cols[-1])[1:]])
     big=[r[5] for r in cache if r[1]>=64]
     cuts=[r[5] for r in main]
-    return dict(main=main,cache=cache,fixed=fixed,rotate=rotate,custom=custom,plan=plan,
+    return dict(**exhibits(a,b),main=main,cache=cache,fixed=fixed,rotate=rotate,custom=custom,plan=plan,
         model_us=st.median(plans['model']),initial_plans=[float(r[key,'auto']['plan_us']) for r in (a,b)],
         chart=[[[t(a,k,m),*span(a,k,m)] for k in MAIN] for m in ('off','auto')],
         cut_range=[min(cuts),max(cuts)],big_range=[min(big),max(big)],

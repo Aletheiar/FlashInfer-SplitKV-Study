@@ -5,6 +5,10 @@ from model import automatic
 if not __debug__:raise RuntimeError("Run without -O to enable validation")
 for folder in sys.argv[1:] or ['results','repeat']:
     d=Path(folder)
+    if (d/'correctness.json').exists():
+        from evidence import optimization
+        optimization(d.resolve())
+        continue
     if "method" in (d/"summary.csv").read_text().splitlines()[0]:
         from evidence import validate_extra
         validate_extra(folder)
@@ -87,22 +91,56 @@ def check_tex(tex, d):
     must(f"{env['L2_bytes']:,} 字节",env['gpu'].removeprefix('NVIDIA GeForce '),env['torch'],env['flashinfer'],env['triton'],env['python'])
     plans=json.loads((ROOT/'extra/samples.json').read_text())[-1]['plans']
     assert all(sorted(row[2] for row in plans[k])[75]>40 for k in ['host','device'])
-    print('Report OK: queue model, tables 1-7, latency, IQR, bandwidth, errors and plan')
+    import re
+    assert list(map(int,re.findall(r'\\captext\{表 (\d+)\\quad',tex)))==list(range(1,11))
+    opt=d['optimization']
+    v=opt['pairs'][-1]
+    u=opt['pairs'][0]
+    scan=opt['scan']
+    for row in opt['pairs']:
+        must(' & '.join([k(row[0]),*[f'{n:.2f}' for n in row[1:4]],*[f'{n:.1f}' for n in row[4:7]],f'{row[-1]}/31'])+r'\\')
+    for cap,n,partial,merge,pc,total,q1,q3 in scan:
+        must(' & '.join([f'{cap:,}',str(n),f'{partial:.2f}',f'{merge:.2f}',f'{pc:.2f}\\%',f'{total:.2f}',f'{q1:.2f}--{q3:.2f}'])+r'\\')
+    assert all(x==opt['registers'][0] for x in opt['registers'])
+    assert sum(row[7]>0 for row in opt['pairs'])==2
+    assert max(u[8],u[10])<=min(u[9],u[11])
+    assert max(z[6] for z in scan[-2:])<=min(z[7] for z in scan[-2:])
+    must(scientific(opt['fp_error']),scientific(opt['pair_error']),
+         f"从 {opt['registers'][0][0]} 增至 {opt['registers'][0][1]}",
+         f"{d['roofs'][0]:.2f}--{d['roofs'][1]:.2f} TFLOP/s",f"{d['ridge'][0]:.1f}--{d['ridge'][1]:.1f} FLOP/B",
+         f"中位耗时下降 {v[7]:.2f}\\%",f"中位耗时上升 {-u[7]:.2f}\\%",
+         f"{v[8]:.2f}--{v[9]:.2f} 移到 {v[10]:.2f}--{v[11]:.2f}",
+         f"合并增加 {opt['growth']:.2f} 微秒",f"{scan[0][4]:.2f}\\% 升至 {scan[-1][4]:.2f}\\%",
+         f"中位数相差 {scan[-1][5]-scan[-2][5]:.2f} 微秒",
+         '4,608 个 CUDA 核心','1,425--2,347 MHz','python optimize.py --out rerun_opt')
+    print('Report OK: tables 1-10, IQR, planning, errors, roofline, paging, GQA and reduction')
 
 def check_ppt(ppt,md,d):
     def read(xml):
         return [n.text for n in ET.fromstring(xml).iter() if n.tag.endswith('}t') and n.text]
     with zipfile.ZipFile(ppt) as z:
+        assert len([p for p in z.namelist() if p.startswith('ppt/slides/slide') and p.endswith('.xml')])==6
+        sections=md.split('\n## ')[1:]
+        assert len(sections)==6
         slides=[read(z.read(f'ppt/slides/slide{i}.xml')) for i in range(1,7)]
         for i in range(1,7):
             note=read(z.read(f'ppt/notesSlides/notesSlide{i}.xml'))
             lines=note[1:note.index('Sources')]
-            for line in lines[0].split('　')+lines[1:]:
-                assert line in md,line
+            head,*body=sections[i-1].strip().split('\n\n')
+            stamp,cue=lines[0].split('　',1)
+            assert head.endswith(stamp) and body==['> '+cue]+lines[1:],i
         for key,*_,cap,n in d['main']:
             assert ' '.join([key.replace('-',' / '),f'{cap:,}',str(n)]) in ' '.join(slides[3])
-        for cap,n,a,_,_,b,l,h,_ in d['fixed']:
-            assert f"{cap:,} {n} {a:.2f} {b:.2f} {l:.2f}–{h:.2f}" in ' '.join(slides[5])
+        for mode,n,a,b,l,h in d['anchors']:
+            title={'off':'关闭切分','auto':f"自动 {d['main'][-1][7]:,}"}.get(mode)
+            title=title or f"{int(mode):,}"
+            assert f"{title} {n} {a:.2f} {b:.2f} {l:.2f}–{h:.2f}" in ' '.join(slides[5])
+        pairs=d['optimization']['pairs']
+        for value in [f"{d['rotate'][-1][4]:.2f} 倍",f"下降 {pairs[-1][7]:.2f}%",f"上升 {-pairs[0][7]:.2f}%",f"{d['saved']:.0f} 微秒"]:
+            assert value in ''.join(slides[5]),value
+        assert '防止指数上溢' in ''.join(slides[2])
+        assert f"{d['equal_saved']:.2f} 微秒" in ''.join(slides[4])
+        assert f"{d['saved']:.2f} 微秒" in ''.join(slides[4])
         assert f"{d['delta'][1]:.2f} 微秒" in ''.join(slides[5])
         l,h=d['cut_range']
         for label in [f"{d['percent']:.1f}%",f"{l:.0f}–{h:.0f} GB/s",f"{l*100/PEAK:.0f}% 至 {h*100/PEAK:.0f}%",
@@ -113,6 +151,7 @@ def check_ppt(ppt,md,d):
             return [float(v.text) for v in s.find('.//{*}'+name).findall('.//{*}pt/{*}v')]
         cover,main=sorted(charts,key=lambda c:len(c.findall('.//{*}ser')))
         assert nums(cover,'val')==[v//1024 for v in sizes(MAIN[-1])]
+        assert all(e.get('val')=='1' for e in main.findall('.//{*}showVal')) and main.findall('.//{*}showVal')
         series=main.findall('.//{*}ser')
         assert len(series)==2
         for s,data in zip(series,d['chart']):
@@ -132,5 +171,33 @@ if not sys.argv[1:]:
     src=base/('report/report.tex' if public else '源文件/report.tex')
     if src.is_file():
         check_tex(src.read_text('utf8'),d)
-        ppt=base/'docs/slides.pptx' if public else next(base.glob('*Split-KV*.pptx'))
+        if public:
+            ppt=base/'docs/slides.pptx'
+        else:
+            files=[p for p in base.glob('*Split-KV*.pptx') if p.is_file() and not p.name.startswith('~$')]
+            assert len(files)==1,'Expected one presentation, ignoring Office lock files'
+            ppt=files[0]
         check_ppt(ppt,(base/('speech.md' if public else '四分钟演讲稿.md')).read_text('utf8'),d)
+
+        if public:
+            web=(base/'docs/index.html').read_text('utf8')
+            script=json.JSONDecoder().raw_decode(web.split(',talk=')[1])[0]
+            parts=(base/'speech.md').read_text('utf8').split('\n## ')[1:]
+            assert len(script)==len(parts)==6
+            for row,section in zip(script,parts):
+                head,*body=section.strip().split('\n\n')
+                assert head.endswith(row['title']+'　'+row['time'])
+                assert body==['> '+row['cue']]+row['speech'].splitlines()
+            pairs=d['optimization']['pairs']
+            for file in [web,(base/'README.md').read_text('utf8')]:
+                for value in [f"{d['percent']:.1f}%",f"{pairs[-1][7]:.2f}%",f"{-pairs[0][7]:.2f}%",
+                              f"{pairs[-1][1]:.2f}",f"{pairs[-1][2]:.2f}",f"{d['rotate'][-1][4]:.2f}"]:
+                    assert value in file,value
+            data=json.JSONDecoder().raw_decode(web.split(',data=',1)[1])[0]
+            for folder,idx in [('results',0),('repeat',1)]:
+                with (ROOT/folder/'summary.csv').open() as fh:
+                    for row in csv.DictReader(fh):
+                        key,mode=row['shape'],row['mode']
+                        if key in data and mode in data[key]:
+                            assert data[key][mode][idx]==float(row['median_us'])
+            print('Website OK: rehearsal script and benchmark medians')

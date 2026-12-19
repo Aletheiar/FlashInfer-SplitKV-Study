@@ -14,9 +14,9 @@ def allocate(lengths,cap,overhead=0,workers=4):
     return max(heap)[0],queues
 def automatic(lengths,page=16,sms=36,kvheads=8):
     # v0.7.6.post1 scheduler.cuh, one packed query tile per request.
-    assert all(x%page==0 for x in lengths)
+    assert min(lengths)>0
     budget=2*sms//kvheads
-    lo,hi=max(128//page,1),max(lengths)//page
+    lo,hi=max(128//page,1),ceil(max(lengths)/page)
     while lo<hi:
         mid=(lo+hi)//2
         if sum(ceil(n/(page*mid)) for n in lengths)>budget:lo=mid+1

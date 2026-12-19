@@ -8,11 +8,12 @@ from bench import fi, P, H, G, D, DT, inputs, reference, SHAPES, SYNC
 from model import automatic
 
 @triton.jit
-def partial(Q, KV, Pages, Tasks, O, L):
-    # Tasks contains (request, logical start token in batch, exclusive end).
+def partial(Q, KV, Pages, Indptr, Tasks, O, L):
+    # Tasks contains (request, request-local start, exclusive end).
     t = tl.program_id(0)
     h = tl.program_id(1)
     row = tl.load(Tasks + 3*t)
+    offset = tl.load(Indptr + row)
     lo = tl.load(Tasks + 3*t+1)
     hi = tl.load(Tasks + 3*t+2)
     d = tl.arange(0, 128)
@@ -23,7 +24,7 @@ def partial(Q, KV, Pages, Tasks, O, L):
     for i in range(lo, hi, 32):
         j = i + tl.arange(0, 32)
         valid = j < hi
-        page = tl.load(Pages + j//16, valid, 0)
+        page = tl.load(Pages + offset + j//16, valid, 0)
         addr = ((page*2*16 + j%16)*8 + h//4)*128
         k = tl.load(KV + addr[:, None] + d[None, :], valid[:, None], 0.).to(tl.float32)
         v = tl.load(KV + addr[:, None] + d[None, :] + 16384, valid[:, None], 0.).to(tl.float32)
@@ -38,6 +39,56 @@ def partial(Q, KV, Pages, Tasks, O, L):
     tl.store(L + t*32+h, m + tl.log(den))
 
 @triton.jit
+def _step(q, k, v, valid, m, z, u):
+    scores = tl.sum(k*q[None,:],1) * 0.08838834764831845
+    x = tl.where(valid, scores, -float("inf"))
+    ref = tl.maximum(m, tl.max(x,0))
+    r = tl.exp(m-ref)
+    prob = tl.exp(x-ref)
+    return ref, z*r+tl.sum(prob,0), u*r+tl.sum(v*prob[:,None],0)
+
+@triton.jit
+def partial_v2(Q, KV, Pages, Indptr, Tasks, O, L):
+    # Four query heads share each logical K/V tile and keep separate online states.
+    t, g = tl.program_id(0), tl.program_id(1)
+    row = tl.load(Tasks + 3*t)
+    offset = tl.load(Indptr + row)
+    lo, hi = tl.load(Tasks+3*t+1), tl.load(Tasks+3*t+2)
+    d = tl.arange(0,128)
+    qbase = Q + (row*32+g*4)*128
+    q0 = tl.load(qbase+d).to(tl.float32)
+    q1 = tl.load(qbase+128+d).to(tl.float32)
+    q2 = tl.load(qbase+256+d).to(tl.float32)
+    q3 = tl.load(qbase+384+d).to(tl.float32)
+    m0, m1, m2, m3 = -float("inf"), -float("inf"), -float("inf"), -float("inf")
+    z0, z1, z2, z3 = 0., 0., 0., 0.
+    u0 = tl.zeros([128], tl.float32)
+    u1 = tl.zeros([128], tl.float32)
+    u2 = tl.zeros([128], tl.float32)
+    u3 = tl.zeros([128], tl.float32)
+    for i in range(lo,hi,32):
+        j = i + tl.arange(0,32)
+        valid = j < hi
+        page = tl.load(Pages + offset + j//16, valid, 0)
+        addr = ((page*2*16+j%16)*8+g)*128
+        base = KV + addr[:,None] + d[None,:]
+        k = tl.load(base, valid[:,None], 0.).to(tl.float32)
+        v = tl.load(base+16384, valid[:,None], 0.).to(tl.float32)
+        m0,z0,u0 = _step(q0,k,v,valid,m0,z0,u0)
+        m1,z1,u1 = _step(q1,k,v,valid,m1,z1,u1)
+        m2,z2,u2 = _step(q2,k,v,valid,m2,z2,u2)
+        m3,z3,u3 = _step(q3,k,v,valid,m3,z3,u3)
+    p = t*32+g*4
+    tl.store(O+p*128+d, u0/z0)
+    tl.store(O+(p+1)*128+d, u1/z1)
+    tl.store(O+(p+2)*128+d, u2/z2)
+    tl.store(O+(p+3)*128+d, u3/z3)
+    tl.store(L+p, m0+tl.log(z0))
+    tl.store(L+p+1, m1+tl.log(z1))
+    tl.store(L+p+2, m2+tl.log(z2))
+    tl.store(L+p+3, m3+tl.log(z3))
+
+@triton.jit
 def merge(O, L, Starts, Out, N:tl.constexpr):
     r = tl.program_id(0)
     h = tl.program_id(1)
@@ -49,20 +100,21 @@ def merge(O, L, Starts, Out, N:tl.constexpr):
     o = tl.load(O + (j[:, None]*32+h)*128+d[None, :], mask[:, None], 0.)
     tl.store(Out + (r*32+h)*128 + d, tl.sum(o*z[:, None], 0)/tl.sum(z, 0))
 
-def kernels(q, kv, pages, lengths, cap):
-    tasks, starts, base = [], [0], 0
+def kernels(q, kv, pages, indptr, lengths, cap, version="v1"):
+    tasks, starts = [], [0]
     for r, n in enumerate(lengths):
-        tasks.extend((r, base+i, base+min(i+cap,n)) for i in range(0,n,cap))
+        tasks.extend((r, i, min(i+cap,n)) for i in range(0,n,cap))
         starts.append(len(tasks))
-        base += n
     n = len(tasks)
     block = triton.next_power_of_2(max(b-a for a,b in zip(starts, starts[1:])))
     tasks, starts = [torch.tensor(x,device='cuda',dtype=torch.int32) for x in (tasks,starts)]
     states = torch.empty((n,H,D),device='cuda')
     lse = torch.empty((n,H),device='cuda')
     out = torch.empty_like(q)
+    assert version in ("v1","v2")
+    fn,heads = (partial,H) if version=="v1" else (partial_v2,G)
     def part():
-        partial[(n,H)](q,kv,pages,tasks,states,lse,num_warps=4)
+        return fn[(n,heads)](q,kv,pages,indptr,tasks,states,lse,num_warps=4)
     def reduce():
         merge[(len(q),H)](states,lse,starts,out,block,num_warps=4)
     def both():
@@ -123,7 +175,7 @@ def probe(shape, rng):
             graphs[label]=capture(lambda i: w.run(q,pool[i%count],out=out))
             errors[label]=err(out,ref)
     if shape!='1x4':
-        ops,z = kernels(q,kv,args[1],lengths,cap)
+        ops,z = kernels(q,kv,args[1],args[0],lengths,cap)
         for name,fn in ops.items():
             graphs[name]=capture(lambda i:fn())
         errors['pipeline']=err(z,ref)
