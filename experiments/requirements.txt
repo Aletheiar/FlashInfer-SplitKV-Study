@@ -25,3 +25,4 @@ numpy==2.2.6
 requests
 packaging>=24.2
 filelock
+triton==3.6.0
