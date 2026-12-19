@@ -1,0 +1,185 @@
+\documentclass[UTF8,a4paper,zihao=-4,fontset=windows]{ctexart}
+\usepackage[margin=23mm,top=24mm,bottom=23mm,headheight=16pt]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,fancyhdr,xcolor,hyperref}
+\definecolor{ink}{HTML}{112F45}
+\definecolor{sea}{HTML}{1859A9}
+\definecolor{muted}{HTML}{445F70}
+\hypersetup{colorlinks=true,urlcolor=sea,linkcolor=sea,pdfauthor={},pdftitle={FlashInfer 解码中的 Split-KV 与负载均衡}}
+\setmainfont{Times New Roman}
+\setsansfont{Arial}
+\setCJKsansfont[BoldFont=Microsoft YaHei Bold]{Microsoft YaHei}
+\setmonofont{Consolas}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted}并行计算与算子编程}
+\fancyhead[R]{\small\sffamily\color{muted}FlashInfer 解码中的 Split-KV 与负载均衡}
+\fancyfoot[L]{}
+\fancyfoot[R]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\ctexset{section={format=\Large\sffamily\bfseries\color{ink},beforeskip=12pt,afterskip=6pt},
+subsection={format=\large\sffamily\bfseries\color{sea},beforeskip=10pt,afterskip=4pt}}
+\setlength{\parskip}{3pt}
+\linespread{1.18}\raggedbottom
+\newcommand{\captext}[1]{\par\noindent{\small\sffamily\color{muted}#1}\par}
+\newcommand{\mystrong}[1]{{\sffamily\bfseries\color{sea}#1}}
+\renewcommand{\arraystretch}{1.19}
+\begin{document}
+\begin{center}
+{\sffamily\bfseries\color{ink}\fontsize{20}{28}\selectfont FlashInfer 解码中的 Split-KV 与负载均衡\par}
+\end{center}
+\noindent\mystrong{摘要}\quad 单步解码时，每个请求的每个注意力头只有一行 Query。沿 KV 序列切分能增加并行任务，但还需合并局部输出。本文在 RTX 5070 Laptop GPU 上保持四个请求的总 KV 长度为 16K，比较 FlashInfer 的切分策略。四条请求等长时，自动切分与关闭切分的执行时间相差约 1\%。长度变为 13K、1K、1K、1K 时，单层注意力延迟由 268.34 降至 197.05 微秒，缩短 26.6\%。将固定段长从 1,024 减到 512，延迟没有进一步下降。
+
+\section{只有一行 Query 时，并行度从哪里来？}
+设一个注意力头的维度为 $d$，当前步骤可以访问 $N$ 个历史及当前位置。预填充（prefill）时，模型同时处理一段提示词，各行 Query 可以独立产生输出。FlashAttention-2 利用这种独立性，把不同 Query 块分给多个线程块\,[1,2]。在单步自回归解码（decode）中，每个请求的每个头通常只有一个新查询 $q$。此时要计算
+\[
+ x_j=\frac{q^\mathsf{T} k_j}{\sqrt d},\qquad
+ o=\frac{\sum_{j=1}^N \exp(x_j)v_j}{\sum_{j=1}^N \exp(x_j)}.
+\]
+单行查询仍须访问 $N$ 对键和值（KV）。不同请求、不同头依然可以并行，困难在于请求数较少，或某个请求远长于同批其余请求。前者可能没有足够多的独立任务，后者可能让一部分执行单元先完成、其余执行单元继续工作。
+
+Flash-Decoding 把同一查询的 KV 序列分成多段，分别计算再归约\,[3]。FlashInfer 将这种可组合的注意力状态用于推理任务的划分和调度\,[4]。当请求数和总 KV 长度不变时，请求长短相差越大，切分能节省的时间是否越多？把每段再切短一些，还会更快吗？
+
+\subsection{与论文实验的关系}
+论文图 8 在 A100 和 H100 上比较不同实现的带宽或算力利用率，覆盖多种长度分布。为了单独考察切分的影响，实验在同一张显卡上固定 FlashInfer 后端，只改变切分策略，比较单层解码注意力的执行时间。
+
+\noindent\mystrong{工作范围}\quad 本文复算课堂例题，实现了四队列调度模拟，编写并运行带正确性校验的 GPU 测试程序，读取自动规划结果并对照源码分析。注意力内核和库内规划器均来自 FlashInfer，本文未改写它们。
+\newpage
+\section{分段之后如何得到同一个答案}
+\subsection{局部输出必须配上归一化尺度}
+对非空分段 $I$，记 $Z_I=\sum_{j\in I}\exp(x_j)$，局部输出为 $o_I=\sum_{j\in I}\exp(x_j)v_j/Z_I$，并保存 $\ell_I=\log Z_I$。对于两个不相交的分段 $A,B$，分母满足 $Z_{A\cup B}=Z_A+Z_B$，分子也可以相加。以 $m=\max(\ell_A,\ell_B)$ 为共同参考，取 $a=\exp(\ell_A-m)$、$b=\exp(\ell_B-m)$，得到稳定的合并式\,[4,5]。
+\[
+ o_{A\cup B}=\frac{a o_A+b o_B}{a+b},\qquad
+ \ell_{A\cup B}=m+\log(a+b).
+\]
+减去同一个 $m$ 会把分子分母乘上相同因子，且新指数项不超过 1。精确算术下，这种合并等价于对分子和分母分别求和，所以可以用树形归约。浮点加法会因次序不同而出现舍入误差。课堂的在线 Softmax 逐段更新状态，这里让各段先独立产生状态，再做归约。
+
+\subsection{用课堂算例检验合并}
+采用第 10 讲的四个位置\,[1]。未归一化权重为 $(1,2,4,8)$，对应值为 $(2,4,6,8)$。前半段输出 $10/3$，后半段输出 $88/12$。两段的权重和之比为 $3:12$，所以完整输出为
+\[
+ \tfrac{3}{15}\cdot\tfrac{10}{3}+\tfrac{12}{15}\cdot\tfrac{88}{12}
+ =\tfrac{98}{15}\approx6.5333.
+\]
+若直接平均两个输出，得到 $5.3333$，相差 $1.2$。即便两段长度相同，段内指数权重之和也可能完全不同。在 \texttt{model.py} 中，另生成 1,000 组长度为 64 的标量例子，分数均匀取自 $[-30,30]$，值取自 $[-1,1]$，随机选择一个内部分界点。双精度下，分段合并与整行计算的最大绝对差约为 $1.33\times10^{-15}$。
+
+\subsection{从数学可分到实际调度}
+论文算法 1 依据输入长度和可用线程块数估计分段上限，按任务长度排序，用优先队列把任务分给预计负载最小的线程块\,[4]。简化到单头、四个等速队列，令 $1\mathrm K=1{,}024$ 个位置。长度为 $(13,1,1,1)\mathrm K$ 的四个请求合计 16K，平均负载为 4K。按 4K 切分后得到三个 4K 和四个 1K，恰好可以使所有队列各处理 4K。这个模型没有计算合并成本，也没有模拟显存带宽和 GPU 的硬件调度，不能把 $13/4$ 当作实测加速比。
+
+\noindent\mystrong{一个反例}\quad 平均负载为 4K 并不意味着每个队列都能分到 4K。若请求为 $(7,3,3,3)\mathrm K$，同样按 4K 切分，只能得到一个 4K 和四个 3K。四个队列中至少有一个要接收两个片段，最长队列需要处理 6K。若把上限降至 1K，理想负载可以回到 4K，但任务数从 5 增至 16。这正是后续实验要观察的权衡。
+\newpage
+\section{如何在同一后端比较切分策略}
+\subsection{固定总长度的对照设计}
+实验使用 RTX 5070 Laptop GPU，含 36 个流式多处理器（SM），驱动版本 621.14。运行环境为 Ubuntu 24.04（WSL2）、Python 3.10.19、PyTorch 2.10.0+cu128、CUDA 12.8 和 FlashInfer 0.7.6.post1。固定使用 \texttt{fa2} 后端和 Tensor Core 路径。使用分页 KV 缓存，每页 16 个位置，按序映射，页内顺序为位置、头、特征维。每个请求只有一个新查询，32 个查询头共享 8 个 KV 头，头维度 128，输入和输出为 FP16。每组使用标准正态随机张量，固定随机种子 1214，组内各策略使用相同数据。
+
+主实验有四个请求，让最长请求从 4K 增至 13K，另外三个等长请求同步缩短。总长度始终为 16K，单层 K 与 V 的有效数据量合计为 $2\times16{,}384\times8\times128\times2=64$ MiB。这里统计存储容量，实际显存流量还受缓存和数据复用影响。补充实验测试单请求的 1K、4K、16K、32K，以及 16 个 1K 短请求。
+
+每组比较关闭切分、自动规划和五档固定段长，共 $9\times7=63$ 种配置。固定段长为 512、1,024、2,048、4,096 和 8,192 个位置，传入 \texttt{fixed\_split\_size} 时除以 16 转成页数。若整条请求都能放入一段，固定上限也可能不触发切分。
+
+\subsection{实际运行的自动策略}
+所选版本的 Tensor Core 解码路径复用了分页预填充的规划代码\,[6]。对本实验的每个请求，四个查询头组成一组，只需要一个查询块。源码给出的切分预算为 $\lfloor2\times36/8\rfloor=9$。对长度为 $L_i$ 个位置的请求，若整批请求数不超过预算，自动策略二分搜索满足下式的最小整页段长 $c$（至少 8 页）：
+\[
+ \sum_i \left\lceil L_i/(16c)\right\rceil\le9 .
+\]
+例如 $(13,1,1,1)\mathrm K$ 中，三个短请求各占一段，长请求最多六段，因此 $c=\lceil832/6\rceil=139$ 页，即 2,224 个位置。运行时读出的段长和任务数分别为 2,224 和 9。若有 16 个 1K 请求，整批已超过预算，自动策略在该例中不切分。这里的分段数按每个 KV 头统计，不能直接理解为整张 GPU 只启动了九个线程块。
+
+\noindent\mystrong{与前页模型的区别}\quad 四队列模拟说明论文按估计成本分配工作的思路。实际测试的 FA2 路径搜索统一段长，按请求枚举工作块。二者都试图平衡负载，具体规划过程不同。
+
+\begin{center}\small
+\begin{tabular*}{.98\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+四个请求的长度（K） & 模型最长用时 & 自动段长（页） & 每段位置上限 & 实测计划段数\\
+\midrule
+$4,4,4,4$ & 4 & 128 & 2,048 & 8\\
+$7,3,3,3$ & 6 & 150 & 2,400 & 9\\
+$10,2,2,2$ & 4 & 128 & 2,048 & 8\\
+$13,1,1,1$ & 4 & 139 & 2,224 & 9\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\captext{第二列是四队列模型按 4K 切分的结果，单位为处理 1K 的时间。其余三列对应 GPU 实验中的自动策略。四组的计划段数与源码推算一致。}
+\newpage
+\section{同样的总长度，不同的切分收益}
+\subsection{计时方法与误差校验}
+每个配置先规划和预热，固定张量、输出缓冲区与执行计划，把 32 次 \texttt{run} 捕获到同一 CUDA Graph 中。每轮用 CUDA Event 包住四次图重放，再除以 128，得到单次执行均时。每种形状预热后进行 21 轮测量，每轮随机打乱七种策略的次序。以 21 个均时的中位数为主指标，用第 25 和第 75 百分位描述波动。加速比为关闭切分的中位数除以待测策略的中位数。图重放包含需要的结果合并，排除首次编译、输入生成、规划和图捕获。
+
+以相同的 FP16 输入转为 FP32，关闭 TF32 后，用分组矩阵乘法和整行 Softmax 计算参考输出。63 种配置均通过有限值和最大绝对误差小于 0.002 的检查，实测最大绝对误差为 $1.53\times10^{-4}$，最大均方根误差为 $1.72\times10^{-5}$。这一检查覆盖本次样本，不保证任意输入下的误差上界。
+
+\begin{center}
+\includegraphics[width=.97\linewidth]{latency.pdf}
+\end{center}
+\vspace{-9pt}
+\captext{图 1\quad 四个请求的长度以 K 为单位，和均为 16K。柱高为首轮实验的中位数，误差线覆盖四分位区间。每个柱子有 21 个计时样本。}
+
+\subsection{最长请求为 13K 时，延迟缩短了 26.6\%}
+四条等长时，关闭切分用时 193.52 微秒，自动切分用时 191.65 微秒。差值只有 1.87 微秒，两者的四分位区间重叠。最长请求增至 13K 时，关闭切分用时 268.34 微秒，自动切分用时 197.05 微秒，节省 71.29 微秒。执行时间缩短 $(1-197.05/268.34)\times100\%\approx26.6\%$，对应 $1.36$ 倍加速。
+
+随着最长请求从 4K 增至 13K，关闭切分时的延迟逐组上升，自动切分时则始终在 190 至 198 微秒之间。这与拆分长请求、减少末尾等待的解释一致。实验没有采集各个 SM 的空闲时间，因此还无法量化负载均衡和访存行为各自的贡献。
+\newpage
+\section{段长、批大小与重复测量}
+\subsection{缩短段长的收益有限}
+\captext{表 1\quad $(13,1,1,1)\mathrm K$ 下的单层延迟。段数按每个 KV 头合计，段长以位置计。表内时间均为微秒。}
+\begin{center}\small
+\begin{tabular*}{.99\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+策略 & 段长上限 & 段数 & 中位数 & 四分位区间 & 复测中位数\\
+\midrule
+关闭 & 全长 & 4 & 268.34 & 264.85--283.17 & 270.17\\
+固定 & 8,192 & 5 & 219.21 & 217.54--228.22 & 218.30\\
+固定 & 4,096 & 7 & 199.23 & 198.39--204.92 & 195.25\\
+固定 & 2,048 & 10 & 199.72 & 197.11--203.12 & 198.33\\
+固定 & 1,024 & 16 & 193.29 & 190.24--198.68 & 190.55\\
+固定 & 512 & 32 & 198.37 & 191.32--204.08 & 191.08\\
+自动 & 2,224 & 9 & 197.05 & 190.99--198.90 & 191.39\\
+\bottomrule
+\end{tabular*}
+\end{center}
+固定段长由 8,192 降至 1,024 时，首轮中位数降低了 25.92 微秒。继续减半到 512，段数翻倍，中位数却回升 5.08 微秒。第二轮这两档只相差 0.53 微秒。增加分段通常会引入更多局部结果写回和合并，但这里各档的四分位区间存在重叠，不能仅凭首轮排名断言 1,024 是最优段长，也不能把全部差值都归因于归约。
+
+\subsection{总长度为 16K 时，单个长请求和多个短请求的差异}
+\captext{表 2\quad 不同请求数和长度下的首轮测量。延迟单位为微秒，最后一列为关闭切分时间除以自动策略时间。}
+\begin{center}\small
+\begin{tabular*}{.97\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule 请求数 $\times$ 每条长度 & 关闭切分 & 自动规划后执行 & 自动段长 & 加速比\\
+\midrule
+$1\times1\mathrm K$ &15.01&7.64&128&1.96\\
+$1\times4\mathrm K$ &52.07&15.26&464&3.41\\
+$1\times16\mathrm K$ &310.84&194.98&1,824&1.59\\
+$1\times32\mathrm K$ &596.33&376.55&3,648&1.58\\
+$16\times1\mathrm K$ &188.59&188.49&未切分&1.00\\
+\bottomrule
+\end{tabular*}
+\end{center}
+单条 16K 请求可以沿 KV 方向增加并行任务，自动规划产生 9 段。16 条短请求本身提供了更多独立工作，自动规划保留整条请求。后一组固定切到 512 时用时 193.57 微秒，略高于关闭切分的 188.59 微秒。两组的 Query 数不同，不能只凭总 KV 长度假设工作量完全相同。
+
+\noindent\mystrong{复测}\quad 沿用相同种子重新启动程序，主实验四组自动加速比分别为 1.00、1.15、1.28、1.41，首轮为 1.01、1.14、1.25、1.36。两轮均观察到长短差异较大时收益更明显。复测考察运行波动，未改变输入样本。
+\newpage
+\section{结论与局限}
+\subsection{如何选择切分策略}
+主实验表明，四个请求长度相近时，切分的收益很小。出现一个明显更长的请求后，允许多个线程块处理同一条请求，可以降低这一批的执行延迟。单条 16K 和十六条 1K 的补充对照还说明，即使 KV 数据量相同，请求本身能提供多少并行任务也会影响切分收益。
+
+实际选择段长时，可以先保留自动策略，按批大小和最长请求占比把常见负载分组，仅对高频且偏斜明显的形状尝试几个固定段长。若多次测试的差距与运行波动相当，保留自动策略更容易适应输入变化。这一建议尚未用真实服务流量验证。
+
+\subsection{单层加速怎样影响实际推理}
+单层计时没有包括规划开销。对预热后的 \texttt{plan} 调用使用主机时钟计时，每次调用后等待 GPU 完成，取 13 次的中位数。在 $(13,1,1,1)\mathrm K$ 下，自动规划首轮为 142.75 微秒，复测约 288 微秒，包含同步与主机端开销。若相同形状的 $M$ 层能共享一次计划，理想化的每层摊销时间为
+\[
+ T_{\mathrm{layer}}\approx T_{\mathrm{run}}+T_{\mathrm{plan}}/M .
+\]
+这个估计忽略了调度与计算重叠。模型其他层、采样和服务排队同样影响实际生成时间，不能将单层 $1.36$ 倍加速换算成完整模型的生成速度。
+
+本实验反复读取固定张量，可能受缓存复用影响。笔记本的频率与功耗也没有锁定。后续可以轮换多组 KV 缓冲区，使用性能分析工具逐项测量访存带宽、活跃线程块和归约耗时，再在真实请求长度轨迹上验证结论。
+
+\subsection{参考文献与复现说明}
+{\small\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}
+[1] 上海交通大学人工智能学院．\href{https://visionary-laboratory.github.io/parallel-computing-course/lectures/10-flash-attention/}{《并行计算与算子编程》第 10 讲，FlashAttention}，在线 Softmax 算例及 FA2 分工。
+
+[2] T. Dao. \href{https://arxiv.org/abs/2307.08691}{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}. ICLR, 2024.
+
+[3] Stanford CRFM. \href{https://crfm.stanford.edu/2023/10/12/flashdecoding.html}{Flash-Decoding for Long-Context Inference}. 2023.
+
+[4] Z. Ye et al. \href{https://arxiv.org/abs/2501.01005}{FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving}. MLSys, 2025. 第 2.2、3.3.1、4.2 节，算法 1，图 6、8。
+
+[5] FlashInfer 团队．\href{https://docs.flashinfer.ai/tutorials/recursive_attention.html}{Attention States and Recursive Attention}，注意力状态与合并公式。
+
+[6] FlashInfer v0.7.6.post1．\href{https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/flashinfer/decode.py}{decode.py} 与 \href{https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/include/flashinfer/attention/scheduler.cuh}{scheduler.cuh}，分页解码接口和分段规划代码。
+
+\mystrong{复现材料}\quad \texttt{bench.py} 生成测量记录，\texttt{model.py} 实现教学模型，\texttt{verify.py} 校验两次实验。}
+\end{document}
+

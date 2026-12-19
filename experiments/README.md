@@ -1,0 +1,41 @@
+# FlashInfer 解码中的 Split-KV 与负载均衡
+
+## 不用显卡，核对报告数据
+
+在本目录运行以下命令。前两项只依赖 Python 3.10 及以上的标准库。
+
+```bash
+python model.py
+python verify.py
+```
+
+- `model.py` 计算四队列模型和分段合并误差，还按 36 个 SM、8 个 KV 头重算自动段长。
+- `verify.py` 从原始轮次重算四分位数、中位数、加速比、规划耗时，并检查记录的误差、分段数与自动规划。它不会重新执行 GPU 内核。
+- `results/` 是第一轮正式实验，对应 PPT 与报告主表。`repeat/` 是同一随机种子重启程序后的复测。两次使用相同的输入生成方式和策略打乱顺序。
+- 每个目录下的 `env.json` 记录软件和显卡信息，`samples.json` 保存每项 21 个执行均时、13 个规划耗时和规划器信息，`summary.csv` 汇总结果。时间以微秒计。报告图 1 可运行上级目录下的 `report/plot.py` 重新生成，需 Matplotlib、NumPy 和微软雅黑。
+- `shape` 中的连字符连接四条请求的 K 数，例如 13-1-1-1。含 x 时写成请求数乘以每条长度的 K 数。1K = 1,024 个位置。
+- `off` 关闭切分，`auto` 使用 FA2 自身规划，其他数字为固定段长上限（位置数）。`chunk_tokens=0` 说明该配置中未触发切分。`tiles` 是每个 KV 头的工作块数。`speedup` 为同一形状下关闭切分的中位数除以当前中位数。max_abs 与 rmse 对应 FP32 整行参考答案的误差。
+
+## 重跑 GPU 测量
+
+实验机使用 WSL2 Ubuntu 24.04、Python 3.10.19、PyTorch 2.10.0+cu128、FlashInfer 0.7.6.post1、CUDA Toolkit 12.8.1、g++ 13.3，硬件为 36 SM 的 RTX 5070 Laptop GPU。确保有可用的 NVIDIA 驱动、CUDA 12.8 编译工具链和 C++ 编译器。首次运行会 JIT 编译，可能需要几分钟。正式计时排除了首次编译。以下命令用于配置好的 Linux 环境。
+
+```bash
+python bench.py --test --out test-once
+python bench.py --out rerun
+python verify.py rerun
+```
+
+输出路径需要是新目录。快速测试只运行最偏斜的一组，完整校验需要全部 63 种配置。核对不同 GPU 的记录时，须按实际 SM 数调整 model.py 中 automatic 函数的默认 sms 参数。`_plan_info` 和工作区偏移是指定版本的内部接口，升级 FlashInfer 时应重新核对。两轮结果可能随显卡频率、温度和其他任务改变。
+
+若需要从零配置，在已有 CUDA 12.8 的 Linux Python 3.10 虚拟环境里先安装 CUDA 版 PyTorch 2.10.0，再用 requirements.txt 中的版本安装其余包。使用下面的命令前确认本机环境与驱动兼容。依赖列表记录实测环境中使用的关键包，未在第二台机器上进行全新安装验证。
+
+```bash
+python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements.txt
+export MAX_JOBS=3
+```
+
+## 对照资料
+
+[论文 §2.2、§3.3.1、§4.2](https://arxiv.org/abs/2501.01005) 讲注意力状态与平衡调度。[decode.py](https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/flashinfer/decode.py) 给出参数接口，[scheduler.cuh](https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/include/flashinfer/attention/scheduler.cuh) 中的 PrefillBinarySearchKVChunkSize、PrefillSplitQOKVIndptr 和 PrefillPlanInfo 描述本实验的规划路径。

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>只有一行 Query，怎么并行？｜FlashInfer 调度模拟</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6fb;color:#152f3b;font:16px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1060px;margin:auto;padding:4vh 4vw}
+header,.row,.key,.inputs,.head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+header{font:700 13px monospace;letter-spacing:1px;color:#1859a9}
+header span{border:1px solid #8aa9d3;border-radius:16px;padding:4px 12px}
+h1{font-size:clamp(23px,3vw,36px);letter-spacing:-.03em;margin:14px 0 5px}
+p{margin:0 0 14px;color:#455a61}
+.inputs{background:white;border:1px solid #d7e0ec;border-radius:12px;padding:16px 20px;gap:16px}
+label{flex:1 1 200px;font-size:14px;font-weight:600}
+output{float:right;color:#1b4e91;font-variant-numeric:tabular-nums}
+input,select{width:100%;accent-color:#1e5ab4;display:block;margin:10px 0 0;height:26px}
+select{color:inherit;border:1px solid #a8bed8;border-radius:5px;background:white;font-size:14px}
+.key{justify-content:start;margin:15px 0;font:600 14px monospace;gap:12px 18px}
+i{display:inline-block;vertical-align:middle;width:12px;height:12px;border-radius:3px;margin-right:5px}
+.head{margin:12px 0 7px;font-weight:bold}
+.head small{font-weight:500;color:#455a61}
+.row{font:13px monospace;flex-wrap:nowrap;margin:4px 0}
+.track{flex:1;background:#e5eaf2;display:flex;height:24px;border-radius:3px;overflow:hidden}
+.piece{display:flex;align-items:center;justify-content:center;overflow:hidden;color:white;border-right:1px solid white}
+.row b{width:42px;text-align:right}
+.fee{background:repeating-linear-gradient(120deg,#959fa0 0 3px,#c2c9ca 3px 6px)}
+#note{margin:18px 0 12px;padding:12px 14px;border-left:4px solid #1e5ab4;background:#eaf2ff;font-weight:600}
+footer{font-size:13px;color:#526268}
+a{color:#154996}
+@media(max-width:550px){main{padding:18px 4vw}label{flex-basis:100%}.key{gap:8px}header{font-size:11px}.inputs{gap:8px}}
+input{accent-color:#1859a9}</style>
+<main>
+<header><a href="./index.html">← FlashInfer 逐页讲解</a><span>四队列调度模拟</span></header>
+<h1>只有一行 Query，怎么并行？</h1>
+<p>每个请求生成一个 token。四个请求合计要读取 16K 个 KV 位置，调节长度差异，观察最后一个线程块何时完成。</p>
+<section class="inputs">
+<label>请求 A 的长度 <output id="alen"></output><input type="range" min="4" max="13" step="3" value="13" id="long"></label>
+<label>每块最多处理<select id="cap"><option value="8">8K</option><option selected value="4">4K（平均负载）</option><option value="2">2K</option><option value="1">1K</option><option value="0.5">512 tokens</option></select></label>
+<label>每个任务的固定开销 <output id="fee"></output><input type="range" min="0" max="1" step=".05" value="0" id="cost"></label>
+</section>
+<div id="legend" class="key"></div>
+<section id="plot" aria-live="polite"></section>
+<div id="note"></div>
+<footer>模型假设每个请求只看一个头，4 个线程块（CTA）并行执行各自队列。1K = 1024 个位置，处理 1K 计为 1 个时间单位。两图共用时间轴，任务按长度降序分给当前负载最小的队列。切块上限可手动调整。模型未计入结果合并、带宽竞争及硬件调度，不能据此推算真实加速比。<br>
+参考 FlashInfer 论文 §3.3.1 的算法 1、图 6 和 <a href="https://docs.flashinfer.ai/tutorials/recursive_attention.html">Attention 状态合并教程</a>。试试把 A 调至 4K，再增加固定开销并缩小分块。</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id),colors=['#193b66','#386fc4','#9e5527','#715798'],ids='ABCD';
+function schedule(lengths,limit,cost){
+ if(!(limit>0))throw new RangeError('切分长度须大于零');
+ const work=[],queues=lengths.map(()=>({sum:0,items:[]}));
+ lengths.forEach((n,i)=>{for(;n>0;n-=limit)work.push({i,n:Math.min(n,limit)})});
+ for(const job of work.sort((a,b)=>b.n-a.n)){
+  const q=queues.reduce((a,b)=>a.sum<=b.sum+1e-9?a:b);
+  q.items.push(job);q.sum+=job.n+cost;
+ }
+ return {queues,count:work.length,end:Math.max(...queues.map(q=>q.sum))};
+}
+const fmt=x=>Number(x.toFixed(2));
+function draw(){
+ const a=+el('long').value,b=(16-a)/3,cost=+el('cost').value,cap=+el('cap').value,seq=[a,b,b,b];
+ el('alen').value=a+'K';el('fee').value=cost.toFixed(2);
+ el('legend').innerHTML=seq.map((n,i)=>'<span><i style="background:'+colors[i]+'"></i>'+ids[i]+' '+n+'K</span>').join('')+'<span><i class="fee"></i>固定开销</span><span><i style="background:#e5eaf2"></i>空闲</span>';
+ const before=schedule(seq,16,cost),after=schedule(seq,cap,cost),scale=Math.max(before.end,after.end);
+ function chart(title,plan){
+  let html='<div class="head">'+title+'<small>'+plan.count+' 个任务 · 完成时间 '+fmt(plan.end)+'</small></div>';
+  plan.queues.forEach((q,i)=>{
+   html+='<div class="row">CTA '+i+'<div class="track">';
+   for(const job of q.items){
+    if(cost)html+='<div class="fee" style="width:'+cost/scale*100+'%"></div>';
+    html+='<div class="piece" title="'+ids[job.i]+' '+job.n+'K" style="background:'+colors[job.i]+';width:'+job.n/scale*100+'%">'+ids[job.i]+'</div>';
+   }
+   html+='</div><b>'+fmt(q.sum)+'</b></div>';
+  });
+  return html;
+ }
+ el('plot').innerHTML=chart('整条请求分配',before)+chart('沿 KV 切分后分配',after);
+ const diff=fmt(before.end-after.end);
+ el('note').textContent='切分后，最慢队列的用时'+(diff===0?'不变':(diff>0?'减少 ':'增加 ')+Math.abs(diff)+' 个单位')+'。'+(after.count>4?'还需把 '+after.count+' 份局部注意力结果合并为 4 份输出，模型没有计入合并耗时。':'当前没有请求超过分块上限。');
+}
+document.querySelectorAll('input,select').forEach(c=>c.oninput=draw);draw();
+</script>
+</html>
