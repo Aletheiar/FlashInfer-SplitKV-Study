@@ -129,23 +129,56 @@ def check_ppt(ppt,md,d):
             head,*body=sections[i-1].strip().split('\n\n')
             stamp,cue=lines[0].split('　',1)
             assert head.endswith(stamp) and body==['> '+cue]+lines[1:],i
-        for key,*_,cap,n in d['main']:
-            assert ' '.join([key.replace('-',' / '),f'{cap:,}',str(n)]) in ' '.join(slides[3])
-        for mode,n,a,b,l,h in d['anchors']:
-            title={'off':'关闭切分','auto':f"自动 {d['main'][-1][7]:,}"}.get(mode)
-            title=title or f"{int(mode):,}"
-            assert f"{title} {n} {a:.2f} {b:.2f} {l:.2f}–{h:.2f}" in ' '.join(slides[5])
-        pairs=d['optimization']['pairs']
-        for value in [f"{d['rotate'][-1][4]:.2f} 倍",f"下降 {pairs[-1][7]:.2f}%",f"上升 {-pairs[0][7]:.2f}%",f"{d['saved']:.0f} 微秒"]:
-            assert value in ''.join(slides[5]),value
-        assert '防止指数上溢' in ''.join(slides[2])
-        assert f"{d['equal_saved']:.2f} 微秒" in ''.join(slides[4])
-        assert f"{d['saved']:.2f} 微秒" in ''.join(slides[4])
-        assert f"{d['delta'][1]:.2f} 微秒" in ''.join(slides[5])
-        l,h=d['cut_range']
-        for label in [f"{d['percent']:.1f}%",f"{l:.0f}–{h:.0f} GB/s",f"{l*100/PEAK:.0f}% 至 {h*100/PEAK:.0f}%",
-                      f"{d['main'][-1][1]:.2f} 降至 {d['main'][-1][2]:.2f}"]:
-            assert label in ''.join(slides[4]),label
+        # The updated deck has its own experimental comparison on the final slide.
+        # The fallback supports the older deck with the planner on slide 4.
+        if '四头共读' in slides[5]:
+            notes=[read(z.read(f'ppt/notesSlides/notesSlide{i}.xml')) for i in range(1,7)]
+            design,results,scan,variants=[' '.join(page) for page in slides[2:6]]
+            assert '论文图 6' in ' '.join(slides[1]) and '防止指数上溢' in ' '.join(notes[1])
+            assert '附录 G.3' in design and '图 8' in design
+            for key,*_,cap,n in d['main']:
+                lengths=key.split('-')
+                assert ' '.join([x+'K' for x in lengths]+['16K']) in design
+                assert sum(map(int,lengths))==16
+                assert f"{key.replace('-', ' / ')} {cap:,} {n}" in notes[4]
+            for mode,n,a,b,l,h in d['anchors']:
+                title={'off':'关闭切分','auto':f"自动 {d['main'][-1][7]:,}"}.get(mode)
+                title=title or f"{int(mode):,}"
+                assert f"{title} {n} {a:.2f} {b:.2f} {l:.2f}–{h:.2f}" in scan
+            assert f"{d['delta'][1]:.2f} 微秒" in scan and f"{d['rotate'][-1][4]:.2f} 倍" in scan
+            assert f"{d['saved']:.0f} 微秒" in ' '.join(notes[4])
+            a,b=d['main'][0],d['main'][-1]
+            gains=[row[1]-row[2] for row in d['main']]
+            assert all(x<y for x,y in zip(gains,gains[1:]))
+            for label in [f"{d['percent']:.1f}%",f"{b[1]:.2f} 降至 {b[2]:.2f}",f"{d['equal_saved']:.2f} 微秒",
+                          f"{d['saved']:.2f} 微秒",f"约为 {b[1]-a[1]:.0f} 微秒",f"约为 {b[2]-a[2]:.0f} 微秒"]:
+                assert label in results,label
+            l,h=d['cut_range']
+            for label in [f"{l:.0f}–{h:.0f} GB/s",f"{l*100/PEAK:.0f}% 至 {h*100/PEAK:.0f}%"]:
+                assert label in ' '.join(notes[3]),label
+            pairs=d['optimization']['pairs']
+            for key,v1,v2,lib,*_ in pairs:
+                assert f"{key.replace('-', ' / ')} {v1:.2f} {v2:.2f}" in variants and min(v1,v2)>lib
+            for v in [f"下降 {pairs[-1][7]:.2f}%",f"上升 {-pairs[0][7]:.2f}%",f"有 {pairs[-1][-1]} 轮更快"]:
+                assert v in variants,v
+        else:
+            for key,*_,cap,n in d['main']:
+                assert ' '.join([key.replace('-',' / '),f'{cap:,}',str(n)]) in ' '.join(slides[3])
+            for mode,n,a,b,l,h in d['anchors']:
+                title={'off':'关闭切分','auto':f"自动 {d['main'][-1][7]:,}"}.get(mode)
+                title=title or f"{int(mode):,}"
+                assert f"{title} {n} {a:.2f} {b:.2f} {l:.2f}–{h:.2f}" in ' '.join(slides[5])
+            pairs=d['optimization']['pairs']
+            for value in [f"{d['rotate'][-1][4]:.2f} 倍",f"下降 {pairs[-1][7]:.2f}%",f"上升 {-pairs[0][7]:.2f}%",f"{d['saved']:.0f} 微秒"]:
+                assert value in ''.join(slides[5]),value
+            assert '防止指数上溢' in ''.join(slides[2])
+            assert f"{d['equal_saved']:.2f} 微秒" in ''.join(slides[4])
+            assert f"{d['saved']:.2f} 微秒" in ''.join(slides[4])
+            assert f"{d['delta'][1]:.2f} 微秒" in ''.join(slides[5])
+            l,h=d['cut_range']
+            for label in [f"{d['percent']:.1f}%",f"{l:.0f}–{h:.0f} GB/s",f"{l*100/PEAK:.0f}% 至 {h*100/PEAK:.0f}%",
+                          f"{d['main'][-1][1]:.2f} 降至 {d['main'][-1][2]:.2f}"]:
+                assert label in ''.join(slides[4]),label
         charts=[ET.fromstring(z.read(k)) for k in z.namelist() if '/charts/chart' in k and k.endswith('.xml')]
         def nums(s,name):
             return [float(v.text) for v in s.find('.//{*}'+name).findall('.//{*}pt/{*}v')]

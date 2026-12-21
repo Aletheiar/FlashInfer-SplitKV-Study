@@ -1,8 +1,10 @@
 # FlashInfer 解码中的 Split-KV 与负载均衡
 
-[逐页交互讲解](https://aletheiar.github.io/FlashInfer-SplitKV-Study/) · [四队列调度模拟](https://aletheiar.github.io/FlashInfer-SplitKV-Study/simulator.html) · [实验报告 PDF](docs/report.pdf) · [幻灯片 PDF](docs/slides.pdf) · [下载 PPTX](https://aletheiar.github.io/FlashInfer-SplitKV-Study/slides.pptx) · [演讲稿](speech.md)
+[逐页交互讲解](https://aletheiar.github.io/FlashInfer-SplitKV-Study/) · [四队列调度模拟](https://aletheiar.github.io/FlashInfer-SplitKV-Study/simulator.html) · [实验报告 PDF](docs/report.pdf) · [幻灯片 PDF](docs/slides.pdf) · [下载 PPTX](https://aletheiar.github.io/FlashInfer-SplitKV-Study/slides.pptx) · [演讲稿](speech.md) · [讲稿 PDF](docs/speech.pdf)
 
 同一批四条请求的 KV 总长度固定为 16K。如果其中一条占 13K，把它分给多个线程块能节省多少时间？
+
+[FlashInfer 论文](https://arxiv.org/abs/2501.01005)介绍了 Split-KV 调度与合并。论文图 8 比较不同长度分布下两个库的表现，附录 G.3 比较启用和关闭调度器时的系统延迟。本项目固定请求数和总长度，在 FlashInfer 内对照关闭切分与自动切分，随后用两版自编 Triton 算子测试共享读取的效果。
 
 在 RTX 5070 Laptop GPU 上，四条请求等长时，自动切分只缩短了约 1% 的延迟。当长度变为 13K、1K、1K、1K 时，单层解码注意力的执行时间从 **268.34 μs 降到 197.05 μs**，缩短 **26.6%**。这项测量排除了规划和首次编译时间，完整模型的生成速度还取决于其他层和服务开销。
 
