@@ -64,8 +64,12 @@ def timetables():
     overlap=min(min(a[2] for a in t if a[3]==0)-max(a[1] for a in t if a[3]==0) for t in ts)
     print('Minimum overlap in timer units',overlap)
     assert overlap>0
+    def ratio(t):
+        long=[a for a in t if a[3]==0]
+        return (min(a[2] for a in long)-max(a[1] for a in long))/(max(a[2] for a in t)-min(a[1] for a in t))
+    print('Median common overlap / scan span (%)',100*m(ratio(t) for t in ts))
     rows=sel('validate',label='mirror')
-    for numerator,denominator in [('B9/fix','A8/auto'),('B9/shift','A8/auto'),('B10/auto','A9/shift')]:
+    for numerator,denominator in [('B9/1K','A8/1K'),('B10/1K','A9/1K'),('B9/fix','A8/auto'),('B9/shift','A8/auto'),('B10/auto','A9/shift')]:
         values=[-x for x in vs(rows,numerator,denominator)]
         row('control',numerator+' vs '+denominator,[fmt(m(values))])
     for entry in data:print(*entry)

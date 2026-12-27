@@ -53,6 +53,11 @@ def boundary():
         v=m[r['cnt']]
         v['total']+=1;v['target']+=sm==a[r['m']][0]
         v['first']+=sm==min(a[:-1],key=lambda x:x[2])[0]
+        # Post hoc: treat tied timestamps as a set, not a tie-breaking prediction.
+        first=min(x[2] for x in a[:-1])
+        candidates=[x[0] for x in a[:-1] if x[2]==first]
+        v['ties']+=len(candidates)>1
+        v['covered']+=sm in candidates
         target[r['cnt'],r['L']].append(sm==a[r['m']][0])
     assert len(target)==9 and all(len(a)==49 for a in target.values())
     for k,a in sorted(target.items()):

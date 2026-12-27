@@ -33,7 +33,7 @@ a.axvline(72,c=ink,ls='--',lw=1.2)
 a.set(xlim=(0,108),yticks=[0,1],yticklabels=['尾段早发','尾段排队'],xticks=[0,36,48,72,84,108],xlabel='块编号（虚线为驻留上界）')
 a.invert_yaxis()
 a.spines[:].set_visible(False);a.tick_params(length=0,colors=grey,pad=4)
-for x,t,col in [(0,'满段',blue),(36,'尾段',red),(72,'短行',grey)]:a.text(x+4,-.65,t,color=col,fontweight='bold')
+for x,t,col in [(0,'满段',blue),(36,'尾段',red),(72,'短请求',grey)]:a.text(x+4,-.65,t,color=col,fontweight='bold')
 a.set_ylim(1.5,-1.0)
 axes(b)
 b.axhline(0,color=ink,lw=.8)
@@ -57,6 +57,9 @@ for a,k,title,col in zip(axs,['vsstock','vs512','vs256'],['默认切分','同段
         z=[float(u[k]) for u in rs if u['prefix']==p and u['mode']=='wall']
         a.scatter(i+np.linspace(-.16,.16,len(z)),z,s=11,color=col,alpha=.54)
         a.plot([i-.26,i+.26],[med(z)]*2,color=col,lw=2.4)
+    limits,ticks={'vsstock':((-2,52),[0,25,50]),'vs512':((-6,11),[-5,0,5,10]),
+                  'vs256':((-11,16),[-10,-5,0,5,10,15])}[k]
+    a.set(ylim=limits,yticks=ticks)
     a.set(xticks=range(4),xticklabels=list("ABCD"),xlim=(-.5,3.5))
 axs[0].set_ylabel('墙钟省时（%）')
 save(fig,'validation')

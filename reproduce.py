@@ -52,6 +52,10 @@ def main():
                 shutil.copyfile(tex, dest / tex.name)
             for pdf in (ROOT / "docs/source").glob("*.pdf"):
                 shutil.copyfile(work / "figures" / pdf.name, dest / pdf.name)
+    print("\nSupplementary calibration and test (separate manifest)", flush=True)
+    if not (DATA / "followup" / "SHA256SUMS.txt").is_file():
+        raise FileNotFoundError("Missing supplementary checksum manifest")
+    subprocess.run([sys.executable, "-B", CODE / "followup" / "analyze.py"], cwd=ROOT, check=True)
     print("\nChecks passed. Outputs:", OUT)
 
 
