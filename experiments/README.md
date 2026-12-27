@@ -15,8 +15,8 @@ python -B reproduce.py
 | 表 1–3、图 1–2 | baseline 的 results、threshold，placement 的 validate、track、move | report_tables.csv |
 | 表 4–5、图 3–4 | resources 的 track、speed、scan、held、tail_track、tail_speed | holdout.csv、per_seed.csv、summary.csv |
 | 表 6、图 5 | residency 的 release、refill | capacity.csv 和终端输出 |
-| 图 6 及前后对照 | residency 的 hold、native、remap、arrivals、swap | hold_seeds.csv、placements.csv、swapgain.csv |
-| 表 7–8、图 7 及第 10 页负例 | residency 的 confirm、validation | confirm_seeds.csv、validation_seeds.csv |
+| 表 7、图 6 及前后对照 | residency 的 hold、native、remap、arrivals、swap | hold_seeds.csv、placements.csv、tail_timing.csv、swapgain.csv |
+| 表 8–9、图 7 及第 10 页负例 | residency 的 confirm、validation | confirm_seeds.csv、validation_seeds.csv |
 
 直接编译可在 [docs/source](../docs/source/) 内运行两次 XeLaTeX。若要从数据重画七张图，先安装 NumPy、Matplotlib、MiKTeX 或 TeX Live、ctex 和 Windows 字体（含微软雅黑、宋体、Arial、Consolas、Times New Roman），然后从仓库根目录执行以下命令。
 
@@ -33,7 +33,9 @@ xelatex -interaction=nonstopmode -halt-on-error report.tex
 - **第 4 页**在九条请求的 12 轮轨迹中，每轮逐一核对 36 对块的 SM 编号、时间区间与任务表项。终端输出偏移前后访问同一表项的配对数。
 - **第 5–6 页**按 [探索过的网格](resources/excluded.csv) 排除 45 个 (S,G) 组合，留出 71 个。每个形状取第一轮统计配对命中数，另检验五轮是否一致。固定间隔的失败预测和定向追加的事前预测分别见 [初始假设](resources/predict1.md) 和 [追加对照](resources/predict3.md)。
 - **第 7 页**将动态共享内存作为自变量，使用 CUDA 接口读取每个 SM 的驻留上界。独立微基准和 FA2 插桩分开运行。第 73 块去向的实验比较只缩短一条、缩短两条和不缩短三种条件。未测得 L2 命中率。
-- **第 8 页**初版用 640，按同一组查询与历史比较不同次序。独立页上相对相同段长只省 0.23%。尾段实验冻结切分和机器码，交换任务 9–11 与 18–20，改表不计时。图 6 先取每个种子同轮比值的中位数，再跨七个种子取中位数。
+- **第 7 页第 6.1 节**比较的是 hold 中同样排序并跨头分发的两个版本（const 为 512，new 为 640）。共享输入上 512 有 9/14 组更快。切分和合并工作量也变了，这一比较单独不能归因到共驻。
+- **第 8 页表 7**根据已有的 arrivals 轨迹事后分析。每种共享条件和尾长只有一对轨迹，共八对。按请求号、段号、KV 头号匹配同一尾段，以每次启动中最早的块入口为时间零点。共驻要求同一 SM 且执行区间相交。每个条件的 early 行汇总比 late 运行更久和更早结束的尾段个数。96 是块级配对数，不能当作 96 次独立重复。表中取 prefix=1536、r=384。两种次序的末尾段结束时刻相差 13.632−11.552=2.080 μs，末块结束时刻仅相差 13.632−13.248=0.384 μs。
+- **图 6**的无插桩计时来自 swap，固定切分和机器码，只交换表项 9–11 和 18–20（四个头，对应块号 36–47 和 72–83）。改表不计时。先取每个种子同轮省时率的中位数，再跨七个种子取中位数。
 - **第 9 页**的部署规则见 [dispatch](residency/policy.py)。CPU 已知共享长度。头数为 2、4 或 8，切分前有 72–96 个头任务，其中 8–20 个达到共享长度，共享至少 1,024 且达到最长行的 75%，最长行不超过 2,560 时使用 512 和跨头降序，其他情况回退。门槛仅限定本次测试范围。
 - 调参集 confirm 对四种形状各测六个共享种子，比较默认和 18 个固定段长，四组都选到 256。独立集 validation 每种形状另取八个种子，检查 24 套不同的 Q、KV 和输出。每样本用 31 轮中位时间算省时率，再跨 32 个样本取中位数。按形状分层有放回重采样 10,000 次。相对 256 的墙钟省时区间为 0.42% 至 3.23%。在 validation_seeds.csv 中筛选 mode=wall、vs256<0 可找到八个负例。脚本按 seed 对齐这八组的事件计时，输出两个计时口径各自的变化中位数。时间以微秒计，wall 覆盖规划、24 次调用和同步，event 为单次 GPU 平均执行时间。
 
