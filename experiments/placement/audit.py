@@ -49,7 +49,18 @@ def timetables():
             counts.append(next(iter(sizes)))
         a=[-v for v in vs(sel('move',n=n,x=0),s,0)]
         row('T3',f'{n} shift {s}',counts+[fmt(v) for v in (m(a),min(a),max(a))])
-    ts=sel('track',n=9,x=0)[0]['traces']['0']
+    nine=sel('track',n=9,x=0)[0]['traces']
+    for shift,expected in [('0',432),('1',0)]:
+        assert len(nine[shift])==12
+        same=0
+        for t in nine[shift]:
+            assert len(t)==72
+            for u,v in zip(t[:36],t[36:]):
+                assert u[0]==v[0] and max(u[1],v[1])<min(u[2],v[2])
+                same+=u[3:5]==v[3:5]
+        assert same==expected
+        print('Same table entry in 432 concurrent pairs, shift',shift,same)
+    ts=nine['0']
     overlap=min(min(a[2] for a in t if a[3]==0)-max(a[1] for a in t if a[3]==0) for t in ts)
     print('Minimum overlap in timer units',overlap)
     assert overlap>0

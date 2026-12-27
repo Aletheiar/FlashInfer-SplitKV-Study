@@ -34,6 +34,12 @@ def check():
             for k in ('stock','512','256'):x['vs'+k]=100*(1-v['new']/v[k])
             rows.append(x)
     write('validation_seeds',rows)
+    # This subset was selected after observing the wall times.
+    event={x['seed']:x['vs256'] for x in rows if x['mode']=='event'}
+    losses=[x for x in rows if x['mode']=='wall' and x['vs256']<0]
+    assert len(losses)==8 and len(event)==32 and min(event.values())>0
+    print('Post hoc wall losses vs 256: n, median event saving %, median wall increase %',
+          len(losses),med(event[x['seed']] for x in losses),-med(x['vs256'] for x in losses))
     print('fp32 max',max(v['err'] for r in data for v in r['meta'].values()))
     rng=random.Random(381014)
     for mode in ('wall','event'):

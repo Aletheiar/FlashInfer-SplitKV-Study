@@ -1,30 +1,57 @@
 \documentclass[UTF8,a4paper,zihao=-4,fontset=windows]{ctexart}
-\usepackage[margin=23mm,top=24mm,bottom=23mm,headheight=16pt]{geometry}
-\usepackage{amsmath,amssymb,booktabs,graphicx,fancyhdr,xcolor,hyperref}
-\definecolor{ink}{HTML}{112F45}
-\definecolor{sea}{HTML}{1859A9}
-\definecolor{muted}{HTML}{445F70}
-\hypersetup{colorlinks=true,urlcolor=sea,linkcolor=sea,pdfauthor={FlashInfer Split-KV Study},pdftitle={FlashInfer 解码中的 Split-KV 与负载均衡}}
+\usepackage[left=23mm,right=23mm,top=23mm,bottom=23mm,headheight=24pt,headsep=16pt,footskip=28pt]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,fancyhdr,xcolor,caption,enumitem}
+\usepackage[unicode,bookmarksnumbered,hypertexnames=false]{hyperref}
+\definecolor{ink}{HTML}{102F44}
+\definecolor{blue}{HTML}{155488}
+\definecolor{muted}{HTML}{405B6B}
+\definecolor{line}{HTML}{B9CBDA}
 \setmainfont{Times New Roman}
 \setsansfont{Arial}
-\setCJKsansfont[BoldFont=Microsoft YaHei Bold]{Microsoft YaHei}
 \setmonofont{Consolas}
+\setCJKfamilyfont{paperhei}[BoldFont=Microsoft YaHei Bold]{Microsoft YaHei}
+\renewcommand{\CJKsfdefault}{paperhei}
+\newcommand{\papertitle}{FlashInfer 解码中的 Split-KV 与负载均衡}
+\newcommand{\subtitletext}{GPU 线程块配对的预测、失效边界与调度优化}
+\newcommand{\authorname}{FlashInfer Split-KV Study}
+\newcommand{\byline}{并行计算与算子编程\quad 课程研究报告}
+\hypersetup{pdftitle={\papertitle},pdfsubject={\subtitletext},pdfauthor={\authorname},colorlinks=true,urlcolor=blue,linkcolor=blue,citecolor=blue}
 \pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\small\sffamily\color{muted}并行计算与算子编程}
-\fancyhead[R]{\small\sffamily\color{muted}FlashInfer 解码中的 Split-KV 与负载均衡}
-\fancyfoot[L]{\small\color{muted}FlashInfer Split-KV Study}
-\fancyfoot[R]{\small\sffamily\color{muted}\thepage}
-\renewcommand{\headrulewidth}{0.35pt}
-\ctexset{section={format=\Large\sffamily\bfseries\color{ink},beforeskip=12pt,afterskip=6pt},
-subsection={format=\large\sffamily\bfseries\color{sea},beforeskip=10pt,afterskip=4pt}}
-\setlength{\parskip}{3pt}
-\linespread{1.115}\clubpenalty=10000\widowpenalty=10000\displaywidowpenalty=10000\setlength{\abovedisplayskip}{6pt}\setlength{\belowdisplayskip}{6pt}\raggedbottom
-\newcommand{\captext}[1]{\par\noindent{\small\sffamily\color{muted}#1}\par}
-\newcommand{\mystrong}[1]{{\sffamily\bfseries\color{sea}#1}}
-\renewcommand{\arraystretch}{1.16}
-\begin{document}
+\fancyhead[L]{\small\sffamily\color{muted}\papertitle}
+\fancyhead[R]{\small\sffamily\color{muted}\nouppercase{\firstmarksection}}
+\newcommand{\firstmarksection}{\leftmark}
+\renewcommand{\sectionmark}[1]{\markboth{\thesection\quad #1}{}}
+\fancyfoot[C]{\small\color{muted}\thepage}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{line}\leaders\hrule height .5pt\hfill}}
+\ctexset{
+ section={format=\sffamily\bfseries\fontsize{15}{21}\selectfont\color{ink},beforeskip=12pt,afterskip=6pt,aftername=\quad},
+ subsection={format=\sffamily\bfseries\fontsize{12}{17}\selectfont\color{blue},beforeskip=9pt,afterskip=4pt,aftername=\quad}}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{2em}
+\linespread{1.09}
+\raggedbottom
+\clubpenalty=10000\widowpenalty=10000\displaywidowpenalty=10000
+\setlist[enumerate]{leftmargin=2.1em,itemsep=3pt,topsep=3pt,parsep=0pt,label={\color{blue}\sffamily\bfseries\arabic*.}}
+\setlength{\abovedisplayskip}{6pt}\setlength{\belowdisplayskip}{6pt}
+\renewcommand{\arraystretch}{1.18}
+\DeclareCaptionFont{captionink}{\color{muted}}
+\captionsetup{hypcap=false,font={small,captionink},labelfont={bf,sf},labelsep=quad,skip=5pt}
+\captionsetup[table]{position=top}
+\newcommand{\keyterm}[1]{{\sffamily\bfseries\color{ink}#1}}
+\newcommand{\topic}[1]{\par\noindent\keyterm{#1}\quad}
+\newcommand{\fig}[3][1]{\par\medskip\noindent\begin{minipage}{\linewidth}\centering
+  \includegraphics[width=#1\linewidth]{#2.pdf}\captionof{figure}{#3}\label{fig:#2}\end{minipage}\par\smallskip}
+\newcommand{\tabstart}[3]{\par\smallskip\noindent\begin{minipage}{\linewidth}\centering\small
+  \captionof{table}{#2}\label{tab:#1}\begin{tabular*}{.985\linewidth}{@{\extracolsep{\fill}}#3@{}}\toprule}
+\newcommand{\tabend}{\bottomrule\end{tabular*}\end{minipage}\par\smallskip}
+\newcommand{\us}{\,\mathrm{\mu s}}
+\newcommand{\headerblock}{%
+\thispagestyle{plain}
 \begin{center}
-{\sffamily\bfseries\color{ink}\fontsize{20}{28}\selectfont FlashInfer 解码中的 Split-KV 与负载均衡\par}
-\vspace{4pt}
-{\large GPU 线程块配对、驻留与调度}
+{\sffamily\bfseries\color{ink}\fontsize{20}{28}\selectfont\papertitle\par}
+\vspace{3pt}
+{\sffamily\color{blue}\fontsize{14}{20}\selectfont\subtitletext\par}
+\vspace{6pt}
+{\byline\par}
 \end{center}
+\noindent{\color{line}\rule{\linewidth}{.65pt}}\par}

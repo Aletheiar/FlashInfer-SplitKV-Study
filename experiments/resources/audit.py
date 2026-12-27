@@ -55,6 +55,13 @@ def audit(d):
         assert len(checks)==5
         rows.append(dict(S=s,G=r['n'],pairs=total,periodic=baseline,model=new,complete=int(all(u==w for u,v,w in checks))))
     assert len(rows)==71 and sum(x['model'] for x in rows)==821 and all(x['complete'] for x in rows)
+    for s in sorted({x['S'] for x in rows}):
+        group=[x for x in rows if x['S']==s]
+        print('Holdout S, shapes, pairs, periodic, model, all rounds:',s,len(group),
+              *(sum(x[k] for x in group) for k in ('pairs','periodic','model','complete')))
+    exact=sum(x['periodic']==x['pairs'] for x in rows)
+    assert exact==17
+    print('Periodic first-round exact shapes',exact)
     write('holdout',rows)
     print('holdout',len(rows),[sum(r[k] for r in rows) for k in ('pairs','periodic','model','complete')])
     for name in ['track','tail_track']:

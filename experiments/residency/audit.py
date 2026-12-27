@@ -47,11 +47,16 @@ def boundary():
         rows.append(dict(R=R,initial=x['before',True],wrong=x['before',False],later=x['after',True],miss=x['after',False]))
     print(rows);write('capacity',rows)
     m=defaultdict(Counter)
+    target=defaultdict(list)
     for r in rec('refill'):
         a=r['cta']; sm=a[-1][0]
         v=m[r['cnt']]
         v['total']+=1;v['target']+=sm==a[r['m']][0]
         v['first']+=sm==min(a[:-1],key=lambda x:x[2])[0]
+        target[r['cnt'],r['L']].append(sm==a[r['m']][0])
+    assert len(target)==9 and all(len(a)==49 for a in target.values())
+    for k,a in sorted(target.items()):
+        print('FA2 refill (shortened, length)',k,sum(a),'/',len(a))
     print('FA2 refill',dict(m))
 def trace():
     rows=[]
