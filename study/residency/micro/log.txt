@@ -1,0 +1,1 @@
+NVIDIA GeForce RTX 5070 Laptop GPU CUDA 12080 driver 13050 SM 36 shared 101376

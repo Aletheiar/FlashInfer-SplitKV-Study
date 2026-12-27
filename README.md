@@ -1,6 +1,42 @@
 # FlashInfer 解码中的 Split-KV 与负载均衡
 
-[逐页交互讲解](https://aletheiar.github.io/FlashInfer-SplitKV-Study/) · [四队列调度模拟](https://aletheiar.github.io/FlashInfer-SplitKV-Study/simulator.html) · [实验报告 PDF](docs/report.pdf) · [幻灯片 PDF](docs/slides.pdf) · [下载 PPTX](https://aletheiar.github.io/FlashInfer-SplitKV-Study/slides.pptx) · [演讲稿](speech.md) · [讲稿 PDF](docs/speech.pdf)
+[逐页交互讲解](https://aletheiar.github.io/FlashInfer-SplitKV-Study/) · [四队列调度模拟](https://aletheiar.github.io/FlashInfer-SplitKV-Study/simulator.html) · [研究报告 PDF](docs/report.pdf) · [课堂版报告](docs/classroom.pdf) · [幻灯片 PDF](docs/slides.pdf) · [下载 PPTX](https://aletheiar.github.io/FlashInfer-SplitKV-Study/slides.pptx) · [演讲稿](speech.md) · [讲稿 PDF](docs/speech.pdf)
+
+## 第 73 个线程块会去哪？
+
+在一张 36 SM 的 RTX 5070 Laptop 上，给同一批请求追加一个位置，延迟有时增加 48.3%，有时反而降低 12.5%。我们修改 FlashInfer 0.7.6.post1 的 FA2 分页解码路径，记录线程块所在的 SM 和起止时刻，再固定输入、切分和机器码，单独改变任务次序。
+
+[10 页报告](https://aletheiar.github.io/FlashInfer-SplitKV-Study/report.pdf) · [调度器代码](study/residency/patch.py) · [复现说明](study/README.md) · [原始记录](study/residency/validation/raw.jsonl) · [LaTeX](study/源文件/report.tex) · [反例与局限](study/补充分析.md)
+
+**预测在哪里失效？** 每个 SM 能同时容纳 R 个块，整卡最多同时容纳 36R 个。在独立 CUDA 实验中改变动态共享内存，分组模型在容量内预测正确 16,872 / 16,872 个 SM 编号，容量外仅 175 / 5,568。回到 FA2，在 73 个块中仅缩短选定位置的一条请求，147 次里第 73 块都补到了目标 SM。这个规律依赖设备和内核，CUDA 不保证这种分发顺序。
+
+![同一 CUDA 内核在五种驻留容量下的预测命中率](docs/capacity.png)
+
+**为什么不把长段全部分开？** 为了避免两段共用一个 SM，调度器可能把尾段推到首批之后。在换序实验里，这会让它等约 4.3 到 4.7 微秒。共享前缀且尾段长 384 时，让尾段提前发出省时 3.21%。换成独立页，效果明显减弱。[换序实验](study/residency/arrival.py) · [逐种子结果](study/residency/swapgain.csv)
+
+### 新调度器与三种原版配置比较
+
+在 CPU 上按每段页数降序排表，在 GPU 上先发同一段的所有 KV 头。新方案的段长上限为 512。先用四类共享前缀负载各六个种子给原版调参，再换各八个种子。每个样本随机交错 31 轮，墙钟时间含一次规划、24 次注意力调用和同步。
+
+| 原版 FA2 配置 | 墙钟省时中位数 | 95% 分层重采样区间 | 更快的样本 |
+|---|---:|---:|---:|
+| 自动切分 | 28.26% | 27.64% 至 29.23% | 32/32 |
+| 相同切分上限 512 | 5.44% | 4.49% 至 5.95% | 31/32 |
+| 独立调参选出的 256 | 1.41% | 0.42% 至 3.23% | 24/32 |
+
+![四类合成负载相对三种原版配置的逐样本省时率，三个面板的纵轴范围不同](docs/validation.png)
+
+与相同切分对照的 768 份输出逐位一致。相对预调版有 8 组更慢。以上为单卡合成负载，调用者已知共享长度，尚未测服务吞吐或对比专用前缀算子。[独立验证脚本](study/residency/validate.py) · [全部 32 组结果](study/residency/validation_seeds.csv)
+
+在仓库根目录执行以下命令可用 Python 3.10 以上版本离线复核，无需 GPU 或第三方包。
+
+```bash
+python -B study/reproduce.py
+```
+
+## 课堂实验与交互演示
+
+下文页码对应[课堂版报告](docs/classroom.pdf)。六页幻灯片、演讲稿和模拟器沿用课堂展示版本。
 
 同一批四条请求的 KV 总长度固定为 16K。如果其中一条占 13K，把它分给多个线程块能节省多少时间？
 
@@ -66,8 +102,14 @@ python verify.py
 
 [GPU 复现实验说明](experiments/README.md) 列出了环境、运行命令和数据字段。测试使用 FlashInfer 0.7.6.post1 的 FA2 后端，测量程序见 [bench.py](experiments/bench.py)。
 
-[报告源文件](report/report.tex) 和[绘图脚本](report/plot.py) 位于 `report/`。图表已附在目录内。在安装了 Windows 中文字体和 MiKTeX 的环境中，进入该目录执行 `latexmk -xelatex -interaction=nonstopmode -halt-on-error report.tex` 即可编译。更新数据后，可先用安装了 Matplotlib 和 NumPy 的 Python 环境运行 `python plot.py` 重绘图表。
+[课堂版报告源文件](report/report.tex) 和[绘图脚本](report/plot.py) 位于 `report/`。图表已附在目录内。在安装了 Windows 中文字体和 MiKTeX 的环境中，进入该目录执行 `latexmk -xelatex -interaction=nonstopmode -halt-on-error report.tex` 即可编译。更新数据后，可先用安装了 Matplotlib 和 NumPy 的 Python 环境运行 `python plot.py` 重绘图表。
 
 ## 参考资料
 
 论文插图和算法节选来自 Ye 等人的 [FlashInfer 论文](https://arxiv.org/abs/2501.01005)。注意力合并算例参考[《并行计算与算子编程》第 10 讲](https://visionary-laboratory.github.io/parallel-computing-course/lectures/10-flash-attention/)。本项目使用 FlashInfer 提供的[解码接口](https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/flashinfer/decode.py)和[调度器](https://github.com/flashinfer-ai/flashinfer/blob/v0.7.6.post1/include/flashinfer/attention/scheduler.cuh)，实验数据来自上述单层测量。
+
+## 许可与引用
+
+[MIT 许可证](LICENSE)适用于本项目原创代码，包括 Python、CUDA 实验脚本和自编调度逻辑。报告、幻灯片、讲稿、图表和实验数据不在本次代码许可范围内。第三方代码、论文插图及其他引用材料保留原有权利和许可，详见 [FlashInfer 项目](https://github.com/flashinfer-ai/flashinfer) 与报告参考资料。复用实验结果时，建议附上本仓库链接、提交版本和对应的原始记录。
+
+The MIT license applies to original code only. Reports, presentations, figures, datasets and third-party materials are excluded. Third-party licenses remain in effect.

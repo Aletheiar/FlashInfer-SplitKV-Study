@@ -1,0 +1,30 @@
+\documentclass[UTF8,a4paper,zihao=-4,fontset=windows]{ctexart}
+\usepackage[margin=23mm,top=24mm,bottom=23mm,headheight=16pt]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,fancyhdr,xcolor,hyperref}
+\definecolor{ink}{HTML}{112F45}
+\definecolor{sea}{HTML}{1859A9}
+\definecolor{muted}{HTML}{445F70}
+\hypersetup{colorlinks=true,urlcolor=sea,linkcolor=sea,pdfauthor={FlashInfer Split-KV Study},pdftitle={FlashInfer 解码中的 Split-KV 与负载均衡}}
+\setmainfont{Times New Roman}
+\setsansfont{Arial}
+\setCJKsansfont[BoldFont=Microsoft YaHei Bold]{Microsoft YaHei}
+\setmonofont{Consolas}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted}并行计算与算子编程}
+\fancyhead[R]{\small\sffamily\color{muted}FlashInfer 解码中的 Split-KV 与负载均衡}
+\fancyfoot[L]{\small\color{muted}FlashInfer Split-KV Study}
+\fancyfoot[R]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\ctexset{section={format=\Large\sffamily\bfseries\color{ink},beforeskip=12pt,afterskip=6pt},
+subsection={format=\large\sffamily\bfseries\color{sea},beforeskip=10pt,afterskip=4pt}}
+\setlength{\parskip}{3pt}
+\linespread{1.115}\clubpenalty=10000\widowpenalty=10000\displaywidowpenalty=10000\setlength{\abovedisplayskip}{6pt}\setlength{\belowdisplayskip}{6pt}\raggedbottom
+\newcommand{\captext}[1]{\par\noindent{\small\sffamily\color{muted}#1}\par}
+\newcommand{\mystrong}[1]{{\sffamily\bfseries\color{sea}#1}}
+\renewcommand{\arraystretch}{1.16}
+\begin{document}
+\begin{center}
+{\sffamily\bfseries\color{ink}\fontsize{20}{28}\selectfont FlashInfer 解码中的 Split-KV 与负载均衡\par}
+\vspace{4pt}
+{\large GPU 线程块配对、驻留与调度}
+\end{center}

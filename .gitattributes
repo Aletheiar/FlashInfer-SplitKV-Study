@@ -1,0 +1,2 @@
+# Preserve byte-level checksums of the experiment archive on every platform.
+study/** -text
