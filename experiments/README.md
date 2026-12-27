@@ -18,7 +18,8 @@ python -B reproduce.py
 | 表 4–5、图 3–4 | resources 的 track、speed、scan、held、tail_track、tail_speed | holdout.csv、per_seed.csv、summary.csv |
 | 表 6、图 5 | residency 的 release、refill | capacity.csv 和终端输出 |
 | 表 7、图 6 及前后对照 | residency 的 hold、native、remap、arrivals、swap | hold_seeds.csv、placements.csv、tail_timing.csv、swapgain.csv |
-| 表 8–9、图 7 及第 10 页原八个负例 | residency 的 confirm、validation | confirm_seeds.csv、validation_seeds.csv |
+| 表 8–9、图 7 及第 9 页原八个负例 | residency 的 confirm、validation | confirm_seeds.csv、validation_seeds.csv |
+| 表 10、重排反转与满段配对反例 | followup 的 calibration、test | [逐种子复算](followup/analyze.py)及终端输出 |
 
 直接编译可在 [docs/source](../docs/source/) 内运行两次 XeLaTeX。若要从数据重画七张图，先安装 NumPy、Matplotlib、MiKTeX 或 TeX Live、ctex 和 Windows 字体（含微软雅黑、宋体、Arial、Consolas、Times New Roman），然后从仓库根目录执行以下命令。
 

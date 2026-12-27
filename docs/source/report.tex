@@ -4,29 +4,33 @@
 \begingroup
 \setlength{\leftskip}{.8em}\setlength{\rightskip}{.8em}
 \noindent\keyterm{摘要}\quad
-FlashInfer 通过切分长请求，使不同线程块承担相近的计算任务。然而，软件层面的负载均衡能否保证 GPU 硬件层面的负载均衡？我们在解码实验中发现，即使保持原有请求的切分方式不变，额外增加一条极短的请求，也可能使整批请求更快完成。
+FlashInfer 将长请求的历史键值切成多段，交给多个 GPU 线程块并行处理。我们在解码实验中发现，保持原有请求的切分不变，额外增加一条极短的请求，有时反而能让整批更快完成。
 
-为解释这一现象，我们对 FlashInfer 的 CUDA 内核进行插桩，记录线程块在 GPU 上的实际分布和执行时间。实验发现，改变任务总数可能使原本共用同一流式多处理器（SM）的两个长任务分开执行。我们进一步建立线程块配对模型，在 RTX 5070 Laptop GPU 上准确预测了 71 种留出网格中的\keyterm{全部 821 对配对关系}。利用该模型，我们事先设计了三组对照实验，使追加同一条请求分别导致延迟下降 16.46\%、上升 19.42\% 和仅变化 0.30\%。
+我们对 CUDA 内核插桩，发现块数改变后，原本共用同一流式多处理器（SM）的长任务可能分开执行。根据分配轨迹建立的配对模型，在 RTX 5070 Laptop GPU 的 71 种留出网格上正确预测了\keyterm{全部 821 对配对关系}。我们用模型预先设计三组对照，只改变一条长请求的位置，使追加同一条短请求分别导致延迟下降 16.46\%、上升 19.42\%，和仅变化 0.30\%。
 
-一个自然的优化思路是尽量避免长任务共用同一个 SM。然而，进一步实验发现，当线程块数量超过 GPU 的同时驻留容量时，刻意分离长任务可能增加排队时间，反而降低性能。基于这一发现，我们设计了兼顾资源竞争与启动等待的调度策略，并修改 FlashInfer 的规划器和 CUDA 内核。在 32 组共享前缀负载中，计入一次规划和 24 次调用，新策略相对同切分和预调优原版分别省时 \keyterm{5.44\%} 和 \keyterm{1.41\%}（中位数）。
+分散长任务也有代价。若为等空位而推迟启动，即使任务本身运行得更快，也可能更晚完成。我们据此修改 FlashInfer 的规划器和 CUDA 内核，将长段排在前面，并让同一段的各个头在块编号上相邻。在 32 组共享前缀输入上，计入一次规划和 24 次调用，新策略相对同切分原版和独立调优的原版分别省时 \keyterm{5.44\%} 和 \keyterm{1.41\%}（中位数）。
 
-补充实验在另外 32 组输入上发现，\keyterm{沿用原版选出的段长会让重排适得其反}。相对各自同上限的原版，重排在 256 时使总耗时增加 4.68\%，在 512 时却节省 6.27\%。
+另取 32 组输入，与同上限的原版比较。上限为原版选出的 256 时，重排使耗时增加 4.68\%，取 512 时却节省 6.27\%。\keyterm{段长和调度次序需要联合评估。}
 
 \noindent\keyterm{关键词}\quad 解码注意力\quad Split-KV\quad 线程块调度\quad 负载均衡
 \par\endgroup
 \noindent{\color{line}\rule{\linewidth}{.65pt}}\par
 
 \section{引言}\label{sec:intro}
-大模型同时为多个请求生成下一个词元时，要分别扫描各自的历史。短请求可能很快结束，整批却仍在等待最长的那一条。课堂展示中，我们复现了 FlashInfer 的一个基本思路\cite{fi}。把长历史切成几段并行处理，可以缩短这段等待。由此很容易推断，只要知道每段有多长，就能判断哪一批更慢。
+大模型同时为多个请求生成下一个词元时，需要分别扫描各自的历史。短请求很快结束，整批却仍在等待最长的那一条。课堂展示中，我们复现了 FlashInfer 的 Split-KV 方法\cite{fi}。把长历史切成几段并行处理，确实可以缩短这段等待。那么，知道最长一段有多少工作，能否判断哪一批更慢？
 
-这个推断在九条请求上遇到了反例。我们保持最长请求不变，给末条请求多加一个位置，或者用这个位置新开第十条请求。两种方案扫描的总长度相同，后者还要多算一行输出，却快了 12.5\%。最长请求在两种方案中都没有切分。
+我们给九条请求中的最后一条追加一个位置，或用这个位置新开第十条。两批总长相同，最长请求均未切分。新开请求多算一行输出，却快了 12.5\%。
 
-\topic{本文的工作}在课堂切分实验的基础上，本文进一步回答两个问题。
+\topic{本文的工作}从这个反例出发，我们依次检验三个问题。
 \begin{enumerate}
-\item \keyterm{切分不变，整批耗时就相近吗？}我们只改变任务与块号的对应关系，追查第十条请求带来的加速，再用配对模型构造能使延迟反向变化的输入。
-\item \keyterm{长任务分得越散，整批就越快吗？}我们改变每个 SM 能同时容纳的块数，追踪排队的块何时启动。再固定切分，交换长请求的最后一段与短任务的位置，检验谁决定整批的结束时间。
+\item \keyterm{切分不变，为什么耗时会变？}我们只改变任务与块号的对应关系，追踪哪些块共用一个 SM，再用配对模型预测追加请求何时加速、何时减速。
+\item \keyterm{长任务分得越散，整批就越快吗？}我们改变每个 SM 能容纳的块数，观察哪些块需要排队。再固定切分，交换尾段与短请求的位置，比较启动和结束时刻。
+\item \keyterm{切分与调度能否分别优化？}我们先给原版选择段长，再在两种段长上限下分别比较重排前后的耗时，检验原版的选择能否沿用。
 \end{enumerate}
-最后分别改变段长和任务次序，检验两项优化能否叠加。
+
+\topic{研究范围}已有工作分别研究了线程块分配和解码负载均衡\cite{pai,gilman,kvstripe}。Cascade Inference 将共享前缀和私有后缀分开计算再合并\cite{cascade}。本文固定使用 FlashInfer 的 FA2 分页解码路径，研究任务切分和执行次序，不与 Cascade 比较速度。
+
+\topic{代码与数据}\href{https://github.com/Aletheiar/FlashInfer-SplitKV-Study}{github.com/Aletheiar/FlashInfer-SplitKV-Study}。\par\noindent 离线核验用 \texttt{python -B reproduce.py}，GPU 实测步骤见 \texttt{experiments/README.md}。
 
 \newpage
 \section{从请求切分到硬件执行}\label{sec:methods}
@@ -159,14 +163,14 @@ $S$ & 组宽 $w$ & 形状数 & 固定间隔命中 & 分组命中 & 全对形状�
 
 五种配置、三种放法、五个种子共 75 个条件全部满足事前判据。另测的 150 条轨迹与预测逐条吻合，同一 SM 上的两长块确实同时运行。原有请求的输出逐位相同。
 
-同样的额外工作量能带来方向相反的结果。这些输入经过专门构造，模型只预测配对和变化方向，不预测任意批次的延迟。我们于是尝试让长块尽量各占一个 SM。如果长块多到一排放不下，还值得为分开它们而等待吗？
+在这些构造的输入上，配对变化能预测延迟变化的方向。可一旦长块多到一排放不下，分散它们就可能要等空位。这段等待值得吗？
 
 \newpage
 \section{分散长任务的代价}\label{sec:capacity}
 \subsection{长块分散到全部 SM，仍可能更慢}
-按段长降序，同段各头连续发出。14 组输入中 $H=2$ 或 4，切分前有 76 或 84 个头任务。短请求长 17--80，长请求长 1,665--1,919、共享前 1,600 个位置，共 12 个长头任务。上限 640 时每个分三段。相对同上限原版，36 个长块覆盖的 SM 数中位数从 27 增至 36。一次规划供 24 次调用复用，模拟 24 层解码，省时 5.38\%。
+按有效页数降序，同段各头相邻。14 组输入中 $H=2$ 或 4，切分前有 76 或 84 个头任务。短请求长 17--80，长请求长 1,665--1,919、共享前 1,600 个位置，共 12 个长头任务。上限 640 时每个分三段。相对同上限原版，36 个长块覆盖的 SM 数中位数从 27 增至 36。一次规划供 24 次调用复用，模拟 24 层解码，省时 5.38\%。
 
-降至 512 后多出 12 个尾段，48 个长块无法各占一个 SM，14 组却有 9 组更快。512 因此值得试，但切分也改变了归约开销。为隔离排队效应，下文将固定切分。
+上限降至 512 后多出 12 个尾段。48 个长块无法各占一个 SM，14 组却有 9 组更快。归约开销也变了。下文先找出排队边界，再固定切分检验等待的代价。
 
 \subsection{用共享内存移动预测失效的位置}
 若每个 SM 可同时容纳 $R$ 块，全卡上限为 $C=SR$。本机解码轨迹显示 $R=2$，即 $C=72$。若静态规律只适用于首批块，改变 $R$ 就应移动失效边界。
@@ -211,22 +215,22 @@ $S$ & 组宽 $w$ & 形状数 & 固定间隔命中 & 分组命中 & 全对形状�
 \topic{无插桩计时}同一负载七个种子均加速，中位数 3.21\%。$r=64$ 时尾段本就早于满段结束，收益为 $-0.28\%$。$r=512$ 时，共享页换成独立页，早发从 7 组中 6 组加速变成 2 组，中位收益从 3.26\% 降至 $-0.42\%$。物理地址复用随之改变，缺少计数器，不能断定是 L2 命中率或带宽所致。
 
 \section{兼顾分散与早启动的调度器}\label{sec:policy}
-配对模型用来诊断共驻，超过 $SR$ 后无法静态预测补位。我们因此不在线指定 SM，只让长段靠前，并在 \texttt{prefill.cuh} 中让同段各头相邻，打破式~\eqref{eq:pair} 的编号条件。
+分散长段有助于减少争用，早启动能缩短等待。超过 $SR$ 后，模型无法单凭块号预测补位。我们采用启发式方法，不指定 SM。CPU 将长段排在前面，GPU 在 \texttt{prefill.cuh} 中让同段各头相邻，打破式~\eqref{eq:pair} 的编号条件。
 \begin{equation}\label{eq:map}
  (x,h)_{\mathrm{orig}}=(j\bmod T,\lfloor j/T\rfloor)
  \quad\longrightarrow\quad
  (x,h)_{\mathrm{new}}=(\lfloor j/H\rfloor,j\bmod H).
 \end{equation}
-CPU 在 \texttt{scheduler.cuh} 中按有效页数降序做稳定插入排序，同步移动请求号、查询块号和 KV 段号，保留归约地址。最坏耗时 $O(T^2)$，临时表最多 1,024 项。仅在 $T\le1{,}024$、统一单查询、无滑窗、允许切分且关闭规划器内部图模式时排序。计时用的是外部图重放。
+CPU 在 \texttt{scheduler.cuh} 中按有效页数降序做稳定插入排序，同步移动请求号、查询块号和 KV 段号，保留归约地址。最坏耗时 $O(T^2)$，临时表最多 1,024 项。仅在 $T\le1{,}024$、统一单查询、无滑窗、允许切分且关闭规划器内部图模式时排序。计时使用外部图重放。
 
 \newpage
 \section{独立评估与讨论}\label{sec:eval}
 \subsection{如何区分切分与重排的收益}
-\topic{冻结的启用条件}设请求数为 $N$，最长为 $M$，主机已知长请求共享前缀长 $P$。\texttt{dispatch} 要求 $H\in\{2,4,8\}$，$72\le HN\le96$，$8\le H\#\{i:L_i\ge P\}\le20$，$P\ge\max(1{,}024,0.75M)$ 且 $M\le2{,}560$。满足时用重排和固定上限 512，否则回退默认版。门槛限定了实测范围。
+\topic{冻结的启用条件}设请求数为 $N$，最长为 $M$，主机已知长请求共享前缀长 $P$。\texttt{dispatch} 要求 $H\in\{2,4,8\}$，$72\le HN\le96$，$8\le H\#\{i:L_i\ge P\}\le20$，$P\ge\max(1{,}024,0.75M)$ 且 $M\le2{,}560$。满足时用重排和固定上限 512，否则回退默认版。
 
 512 来自前期试验（第 6.1 节），未证明最优。固定原版上限 512 可隔离重排收益。另给原版独立调参，每类用六个种子，比较默认与 128 至 2,304（步长 128）各档相对默认的总耗时比中位数，四类均选 256。冻结后每类另取八个种子，打乱请求和物理页。
 
-\tabstart{work}{长度以词元计。长请求均匀取上界减 0--96，短请求长 33--96。右列为墙钟省时率中位数。}{crrrrrr}
+\tabstart{work}{长度以词元计。长请求均匀取上界减 0--96，短请求长 33--96。末两列为墙钟省时率中位数。}{crrrrrr}
 组别 & KV 头 & 长请求 / 总数 & 长度上界 & 共享长度 & 对原版 512 & 对原版 256\\\midrule
 A & 2 & 5 / 44 & 2,240 & 2,112 & 6.73\% & 4.80\%\\
 B & 4 & 4 / 20 & 1,536 & 1,408 & 5.63\% & 3.06\%\\
@@ -235,7 +239,7 @@ D & 4 & 3 / 23 & 2,048 & 1,920 & 5.44\% & 1.26\%\\\tabend
 
 各版本独立工作区、相同输出地址。预热后随机交错测 31 轮。墙钟含决策、一次规划、一次图重放和同步。图内 24 次调用模拟逐层复用规划，各用独立查询、KV 和输出。不计编译、捕获与共享关系发现。另测 GPU 事件。
 
-\subsection{重排有效，但收益取决于比较对象}
+\subsection{计入规划开销后还能快多少}
 \fig[.94]{validation}{每点为一组输入的省时率 $100(1-t_{\mathrm{new}}/t_{\mathrm{base}})$，$t$ 为 31 轮总耗时的中位数。横线为各组八个点的中位数。注意三图纵轴不同，负值表示新方案较慢。}
 
 \tabstart{gain}{32 组留出。时间为跨样本中位数（$\mu$s），省时率先逐样本配对。按组分层重抽种子 10,000 次。}{lrrrrr}
@@ -244,26 +248,30 @@ D & 4 & 3 / 23 & 2,048 & 1,920 & 5.44\% & 1.26\%\\\tabend
 原版 512 & 28.29 & 793.39 & \keyterm{5.44\%} & $[4.49,5.95]\%$ & 31/32\\
 原版 256 & 26.91 & 773.35 & \keyterm{1.41\%} & $[0.42,3.23]\%$ & 24/32\\
 重排 512 & 25.88 & 754.47 & --- & --- & ---\\\tabend
-对原版 256，GPU 省时 3.38\%，墙钟只省 1.41\%。768 份输出与原版 512 逐位相同。四版对 FP32 的最大绝对误差约为 $7.20\times10^{-4}$。
+新版与原版 512 的 768 份输出逐位相同。四版对 FP32 的最大绝对误差约 $7.20\times10^{-4}$。
 
-\topic{消融}另在 24 组调参输入上固定 512，完整方案比只排序、只跨头分发分别节省 2.97\%、2.90\% 墙钟时间（23 轮）。
+\topic{消融}调参集 24 组固定 512，完整方案比只排序、只跨头分发分别省时 2.97\%、2.90\%（墙钟，23 轮）。
+
+对原版 256，GPU 均变快，墙钟却有八组变慢。两者分开测量，不能直接归因于排序。
 
 \newpage
-\subsection{段长和调度能否分别优化}\label{sec:discussion}
-表~\ref{tab:gain} 中对原版 256 的八个负例，GPU 均变快，墙钟却变慢。两种时间分开采集，无法据此把损失归给排序。若准备成本固定，多次复用规划能否摊薄它？
+\topic{复用规划}另取同分布的 24 组校准和 32 组测试，与表~\ref{tab:gain} 分开统计。每组用两个进程，各取 31 轮中位数再平均。一次规划供 $L=1,8,24,32$ 次调用时，重排 512 相对原版 256 省时 0.43\%、2.31\%、3.41\%、4.00\%。另做 15 轮分段计时，$L=1$ 时主机准备多花 $4.00\us$，设备事件省 $2.48\us$。$L=24$ 时设备事件省 $29.09\us$，准备差的区间跨零。
 
-\topic{补充实验}冻结策略后另取同分布 24 组校准、32 组测试，不与表~\ref{tab:gain} 合并。每组用两个独立进程测量，各取 31 轮中位数再平均。同上限两版输出逐位相同。
+用校准集 $L=1,32$ 两点按类拟合墙钟差 $a+bL$，冻结后预测 8 和 24 次。八项方向全对，但取两端均值也全对，线性模型将平均绝对误差从 $11.77$ 降至 $10.12\us$。
 
-\topic{复用规划}一次规划供 $L=1,8,24,32$ 次调用时，重排 512 相对原版 256 分别省时 0.43\%、2.31\%、3.41\%、4.00\%。从 1 到 24 次的配对增益为 4.09 个百分点，分层 95\% 区间为 $[2.51,5.99]$。另测 15 轮，每轮分段计时。$L=1$ 时准备多花 $4.00\us$，设备事件省 $2.48\us$。$L=24$ 时设备事件省 $29.09\us$，准备省 $2.08\us$，但后者区间跨零。准备含决策与规划，无法单独量出排序成本。
+\subsection{原版选出的段长，重排后还能沿用吗}\label{sec:discussion}
+原版调参选了 256，新策略却用 512。我们在新测试集上固定 $L=24$，交叉改变段长和次序。同上限两版输出逐位相同。重排 256 仅作对照，未改动冻结策略。
 
-以原版 256 减重排 512 的墙钟差为 $D$。用校准集两端按类拟合 $D=a+bL$，冻结后预测 8 和 24 次。八项方向全对，但取两端均值也全对。线性模型将平均绝对误差从 $11.77$ 降到 $10.12\us$。C 类在新样本上复用 32 次反而慢了 $7.88\us$，不能据此确定通用转折点。
+\tabstart{cross}{32 组补充测试。墙钟总耗时取中位数，省时率按输入配对后取中位数，负值表示变慢。}{rrrrr}
+段长上限（词元） & 原版（$\mu$s） & 重排（$\mu$s） & 重排省时率 & 重排更快\\\midrule
+256 & 898.75 & 938.37 & $\mathbf{-4.68\%}$ & 3/32\\
+512 & 905.55 & 856.84 & $\mathbf{+6.27\%}$ & 32/32\\\tabend
+上限增至 512 后，29 组由减速转为加速。重排后 512 比 256 省时 8.86\%。令 $D_c$ 为上限 $c$ 下原版减重排的墙钟差。32 组的 $D_{512}-D_{256}$ 均为正，中位数 $102.15\us$，分层 95\% 区间为 $[92.07,111.37]\us$。
 
-\topic{改变上限}固定 $L=24$，记 $D_c$ 为同一上限 $c$ 下原版减重排的墙钟差。\keyterm{重排在 256 下多花 4.68\%，在 512 下节省 6.27\%。}32 组的 $D_{512}-D_{256}$ 全为正，中位数 $102.15\us$，95\% 区间 $[92.07,111.37]$。重排后 512 比 256 省 8.86\%。事后查表，256 下有 80--96 个达到页数上限的块。按模型，降序后首批 36 对全是满段配满段。512 下全批仅有 32--48 个满段。尚未排除访存与归约影响。
-
-\topic{范围}已有研究考察块分发和解码均衡\cite{pai,gilman,kvstripe}。Cascade 分算共享前缀和私有后缀再合并\cite{cascade}。本文只重排 FA2 分页扫描任务，未与 Cascade 比速。
+\topic{是否只因满段配对减少}事后按任务表和式~\eqref{eq:group}、\eqref{eq:map} 推算前 72 块中双方都达到页数上限的对数。上限 256 时，重排后 36 对全满。上限 512 时，重排后 17 组减少、9 组不变、6 组增加，\keyterm{配对数未减少的 15 组也全部加速}。仅凭满段配对数无法判断快慢。本组未实测落点，也未排除访存与归约影响。
 
 \section{结论}
-切分相同，配对仍可改变。模型在同卡留出网格中命中 821/821 对。超过驻留容量后，等空位可能抵消分散的收益。兼顾两者的策略比预调原版省 1.41\%。下一步应在其他设备与真实请求上检验联合选择段长和次序的效果。
+切分相同，任务在 SM 上的分布仍可不同。模型在同卡留出网格中命中 821/821 对。分散长块可能增加等待，兼顾分散和早启动的策略比预调原版省时 1.41\%。同一重排在两个段长下效果相反。选择段长时应同时评估任务次序，并在其他设备和真实负载上验证。
 
 \begingroup
 \fontsize{10}{13.4}\selectfont
@@ -279,11 +287,10 @@ D & 4 & 3 / 23 & 2,048 & 1,920 & 5.44\% & 1.26\%\\\tabend
 \bibitem{green} NVIDIA. \href{https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html}{CUDA Driver API, Green Contexts}.
 \bibitem{occ} NVIDIA. \href{https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__OCCUPANCY.html}{CUDA Runtime API, Occupancy}, \texttt{cudaOccupancyMaxActiveBlocksPerMultiprocessor}.
 \bibitem{pai} Pai S. \href{https://www.cs.rochester.edu/u/spai4/fermi-tbs/fermi-tbs.html}{How the Fermi Thread Block Scheduler Works (Illustrated)}. §3--4. Accessed 2026-12-27.
-\bibitem{gilman} Gilman G R, Ogden S S, Guo T, Walls R J. \href{https://researchprofiles.csumb.edu/en/publications/demystifying-the-placement-policies-of-the-nvidia-gpu-thread-bloc/}{Demystifying the Placement Policies of the NVIDIA GPU Thread Block Scheduler for Concurrent Kernels}. ACM SIGMETRICS Performance Evaluation Review, 2020.
+\bibitem{gilman} Gilman G R, Ogden S S, Guo T, Walls R J. \href{https://researchprofiles.csumb.edu/en/publications/demystifying-the-placement-policies-of-the-nvidia-gpu-thread-bloc/}{Demystifying the Placement Policies of the NVIDIA GPU Thread Block Scheduler for Concurrent Kernels}. ACM SIGMETRICS Perform. Eval. Rev., 2020.
 \bibitem{sm120} iXBT. \href{https://www.ixbt.com/3dv/nvidia-geforce-rtx-5060-ti-8gb-review.html}{GeForce RTX 5060 Ti 8 GB: GB206 architecture}. Accessed 2026-12-27.
-\bibitem{kvstripe} Zhao H, Chen X, Ye Z, et al. \href{https://arxiv.org/abs/2612.20395}{KVStripe: Load-Balanced Execution of Decode Attention in LLM Serving}. arXiv:2612.20395, 2026.
+\bibitem{kvstripe} Zhao H, et al. \href{https://arxiv.org/abs/2612.20395}{KVStripe: Load-Balanced Execution of Decode Attention in LLM Serving}. arXiv, 2026.
 \bibitem{cascade} FlashInfer. \href{https://flashinfer.ai/2024/02/02/cascade-inference.html}{Cascade Inference: Memory Bandwidth Efficient Shared Prefix Batch Decoding}. 2024.
 \end{thebibliography}
-\noindent\href{https://github.com/Aletheiar/FlashInfer-SplitKV-Study}{\keyterm{代码与数据}}\quad 离线核验用 \texttt{python -B reproduce.py}，GPU 实测步骤见 \texttt{experiments/README.md}。
 \par\endgroup
 \end{document}

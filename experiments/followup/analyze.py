@@ -121,6 +121,7 @@ print('direction',correct,'/8, MAE linear vs constant',sum(errors)/8,sum(flat)/8
 
 # Post hoc: logical positions only, no assumption of timing or realized occupancy.
 rows = list(map(json.loads,(folder/'test/1/raw.jsonl').read_text().splitlines()))
+pair_count = {}
 print('Post hoc: full-page blocks total, full/full pairs among logical first 72')
 for k in KEYS:
     total,pairs = [],[]
@@ -131,6 +132,7 @@ for k in KEYS:
         assert len(stream)>=72
         total.append(sum(stream))
         pairs.append(sum(stream[i] and stream[i+36] for i in range(36)))
+        pair_count[r['seed'],k] = pairs[-1]
     print(k,[(min(a),med(a),max(a)) for a in (total,pairs)])
     line('diag event S-F at L=24, rep 1,2,pooled us',[
         med(delta(s,24,'S'+k[1:],'F'+k[1:],reps,3) for s in ids)
@@ -138,6 +140,28 @@ for k in KEYS:
 for rep in (1,2):
     line('rep %d S-F percent (256,512)'%rep,[
         med(gain(s,24,'S'+k,'F'+k,(rep,)) for s in ids) for k in ('256','512')])
+# Pair counts are predictions. Only the elapsed times are observations here.
+other = {r['seed']:r for r in map(json.loads,(folder/'test/2/raw.jsonl').read_text().splitlines())}
+assert all(r['meta']==other[r['seed']]['meta'] for r in rows)
+print('Post hoc: paired comparison at L=24, by change in predicted full/full pairs')
+for cap in ('256','512'):
+    base,key = 'S'+cap,'F'+cap
+    for label,sign in (('decreased',-1),('unchanged',0),('increased',1)):
+        sub = [s for s in ids if (pair_count[s,key]>pair_count[s,base]) -
+               (pair_count[s,key]<pair_count[s,base]) == sign]
+        wins = sum(delta(s,24,base,key)>0 for s in sub)
+        both = sum(all(delta(s,24,base,key,(j,))>0 for j in (1,2)) for s in sub)
+        print(cap,label,len(sub),'faster',wins,'faster in both processes',both)
+        if cap=='512' and sign>0:
+            for s in sub:
+                line(str(s)+'  pairs S,F / savings by process (us)',
+                     [pair_count[s,base],pair_count[s,key]]+
+                     [delta(s,24,base,key,(j,)) for j in (1,2)])
+print('Reordering slows down at 256 and speeds up at 512:',
+      sum(delta(s,24,'S256','F256')<0<delta(s,24,'S512','F512') for s in ids))
+print('256 wins before reordering and 512 wins after:',
+      sum(delta(s,24,'S256','S512')<0<delta(s,24,'F256','F512') for s in ids))
+
 print('Post hoc: MAE by L, linear / constant')
 for i in (0,1):
     line(str([8,24][i]),[sum(e[i::2])/4 for e in (errors,flat)])
