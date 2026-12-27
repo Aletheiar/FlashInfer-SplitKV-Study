@@ -120,7 +120,7 @@ if __name__=='__main__':
     else:
         assert not (folder/'predictions.json').exists() and not (folder/'test').exists()
     files = ['followup/'+x for x in ('design.py','protocol.md','model.py','measure.py')]
-    files += ['common.py','bench.py']+['residency/'+x+'.py' for x in ('policy','patch','loader','probe')]
+    files += ['common.py','bench.py','probe.py']+['residency/'+x+'.py' for x in ('policy','patch','loader')]
     hashes = {x:digest(ROOT/'experiments'/x) for x in files}
     stock, plain, hs = load('plain')
     dst = start(folder/stage/str(rep),predictions=frozen,inputs=hashes,plain=hs)
