@@ -11,13 +11,12 @@
 \setmonofont{Consolas}
 \setCJKfamilyfont{paperhei}[BoldFont=Microsoft YaHei Bold]{Microsoft YaHei}
 \renewcommand{\CJKsfdefault}{paperhei}
-\newcommand{\papertitle}{FlashInfer 解码中的 Split-KV 与负载均衡}
-\newcommand{\subtitletext}{GPU 线程块配对的预测、失效边界与调度优化}
+\newcommand{\papertitle}{FlashInfer 解码中 GPU 线程块配对机制的建模与调度优化}
 \newcommand{\authorname}{FlashInfer Split-KV Study}
 \newcommand{\byline}{并行计算与算子编程\quad 课程研究报告}
-\hypersetup{pdftitle={\papertitle},pdfsubject={\subtitletext},pdfauthor={\authorname},colorlinks=true,urlcolor=blue,linkcolor=blue,citecolor=blue}
+\hypersetup{pdftitle={\papertitle},pdfsubject={并行计算与算子编程课程研究报告},pdfauthor={\authorname},colorlinks=true,urlcolor=blue,linkcolor=blue,citecolor=blue}
 \pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\small\sffamily\color{muted}\papertitle}
+\fancyhead[L]{\footnotesize\sffamily\color{muted}\papertitle}
 \fancyhead[R]{\small\sffamily\color{muted}\nouppercase{\firstmarksection}}
 \newcommand{\firstmarksection}{\leftmark}
 \renewcommand{\sectionmark}[1]{\markboth{\thesection\quad #1}{}}
@@ -48,9 +47,7 @@
 \newcommand{\headerblock}{%
 \thispagestyle{plain}
 \begin{center}
-{\sffamily\bfseries\color{ink}\fontsize{20}{28}\selectfont\papertitle\par}
-\vspace{3pt}
-{\sffamily\color{blue}\fontsize{14}{20}\selectfont\subtitletext\par}
+{\sffamily\bfseries\color{ink}\fontsize{17.5}{26}\selectfont\papertitle\par}
 \vspace{6pt}
 {\byline\par}
 \end{center}

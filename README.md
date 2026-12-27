@@ -1,4 +1,4 @@
-# FlashInfer 解码中的 Split-KV 与负载均衡
+# FlashInfer 解码中 GPU 线程块配对机制的建模与调度优化
 
 **[阅读报告 · PDF，10 页](https://aletheiar.github.io/FlashInfer-SplitKV-Study/report.pdf)**　·　[LaTeX 源文件](docs/source/report.tex)　·　[实验与复现说明](experiments/README.md)　·　[原始数据](data/)
 
