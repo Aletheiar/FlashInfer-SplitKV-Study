@@ -1,0 +1,46 @@
+S,G,source
+8,16,scan
+16,24,scan
+16,28,flip_track tail_track
+16,29,tail_track
+16,30,flip_track
+16,32,flip_track scan
+24,28,flip_track
+24,30,flip_track scan
+24,32,flip_track
+24,37,tail_track
+24,38,tail_track
+24,40,scan
+24,44,flip_track
+24,48,flip_track scan
+32,40,scan
+32,48,flip_track scan
+32,51,tail_track
+32,52,tail_track
+32,56,scan
+32,60,flip_track
+32,62,scan
+32,64,track
+36,37,scan
+36,41,scan
+36,44,flip_track scan
+36,45,scan
+36,48,scan
+36,49,scan
+36,50,scan
+36,52,scan
+36,55,scan
+36,56,tail_track
+36,57,tail_track
+36,58,scan
+36,60,flip_track scan
+36,62,scan
+36,63,scan
+36,64,order_track policy track
+36,65,scan
+36,66,order_track policy scan
+36,67,tail_track
+36,68,order_track policy scan tail_track
+36,70,scan
+36,71,scan
+36,72,policy

@@ -1,1 +1,0 @@
-cuptiProfilerInitialize 2 b'CUPTI_ERROR_INVALID_DEVICE'
